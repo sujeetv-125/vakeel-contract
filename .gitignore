@@ -1,0 +1,14 @@
+# secrets
+.env
+
+# python
+venv/
+__pycache__/
+*.pyc
+
+# runtime data (uploaded contracts, MongoDB files)
+uploads/
+data/
+
+# editor
+.vscode/
