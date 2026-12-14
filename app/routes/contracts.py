@@ -1,17 +1,25 @@
-from bson import ObjectId
+from datetime import datetime, timezone
+import hashlib
 import logging
 import uuid
 from pathlib import Path
 from typing import BinaryIO
 
-from fastapi import APIRouter, UploadFile, File, HTTPException
+from bson import ObjectId
+from fastapi import APIRouter, File, HTTPException, UploadFile
 from pymongo.errors import PyMongoError
+from starlette.concurrency import run_in_threadpool
 
-from app.database import contracts_collection
 from app.config import (
     ALLOWED_EXTENSIONS,
     MAX_FILE_SIZE_MB,
     UPLOAD_DIR,
+)
+from app.database import get_contracts_collection
+from app.models import (
+    ContractListResponse,
+    ContractPublic,
+    ContractUploadResponse,
 )
 from app.service.document_parser import extract_text
 
@@ -25,6 +33,16 @@ logger = logging.getLogger(__name__)
 
 CHUNK_SIZE = 1024 * 1024  # 1 MB
 
+_INTERNAL_CONTRACT_FIELDS = {
+    "text_content": 0,
+    "file_path": 0,
+    "stored_filename": 0,
+    "analysis_run_id": 0,
+    "analysis_fence": 0,
+    "analysis_started_at": 0,
+    "analysis_lease_expires_at": 0,
+}
+
 
 class FileTooLargeError(Exception):
     """Raised when the uploaded file exceeds the size limit."""
@@ -34,10 +52,11 @@ def save_file(
     source: BinaryIO,
     destination: Path,
     max_size: int
-) -> int:
-    """Save uploaded file in chunks."""
+) -> tuple[int, str]:
+    """Save an uploaded file in chunks and return (size, sha256)."""
 
     total_size = 0
+    digest = hashlib.sha256()
 
     try:
         with destination.open("xb") as output:
@@ -53,17 +72,36 @@ def save_file(
                 if total_size > max_size:
                     raise FileTooLargeError
 
+                digest.update(chunk)
                 output.write(chunk)
 
-        return total_size
+        return total_size, digest.hexdigest()
 
     except Exception:
         destination.unlink(missing_ok=True)
         raise
 
 
-@router.post("/upload")
-def upload_contract(file: UploadFile = File(...)):
+def _public_contract(document: dict) -> ContractPublic:
+    """Map an internal MongoDB document to the public allowlist."""
+
+    contract_id = str(document["_id"])
+    return ContractPublic(
+        id=contract_id,
+        mongo_id=contract_id,
+        filename=document.get("filename") or "",
+        size_bytes=document.get("size_bytes"),
+        sha256=document.get("sha256"),
+        created_at=document.get("created_at"),
+        status=document.get("status") or "uploaded",
+    )
+
+
+@router.post(
+    "/upload",
+    response_model=ContractUploadResponse,
+)
+async def upload_contract(file: UploadFile = File(...)):
     """Upload a contract, extract text and save metadata in MongoDB."""
 
     file_path = None
@@ -105,10 +143,11 @@ def upload_contract(file: UploadFile = File(...)):
         max_size = MAX_FILE_SIZE_MB * 1024 * 1024
 
         try:
-            file_size = save_file(
+            file_size, sha256 = await run_in_threadpool(
+                save_file,
                 file.file,
                 file_path,
-                max_size
+                max_size,
             )
 
         except FileTooLargeError:
@@ -133,7 +172,7 @@ def upload_contract(file: UploadFile = File(...)):
 
         # 7. Extract document text
         try:
-            parsed = extract_text(str(file_path))
+            parsed = await run_in_threadpool(extract_text, str(file_path))
 
             if not isinstance(parsed, str) or not parsed.strip():
                 raise ValueError("No text could be extracted.")
@@ -146,17 +185,20 @@ def upload_contract(file: UploadFile = File(...)):
             )
 
         # 8. Save contract information in MongoDB
+        created_at = datetime.now(timezone.utc)
         contract_data = {
             "filename": original_filename,
             "stored_filename": unique_name,
             "file_path": str(file_path),
             "size_bytes": file_size,
+            "sha256": sha256,
             "text_content": parsed,
-            "status": "uploaded"
+            "status": "uploaded",
+            "created_at": created_at,
         }
 
         try:
-            result = contracts_collection.insert_one(contract_data)
+            result = await get_contracts_collection().insert_one(contract_data)
 
         except PyMongoError:
             logger.exception("MongoDB contract insertion failed")
@@ -165,16 +207,16 @@ def upload_contract(file: UploadFile = File(...)):
                 detail="Could not save contract information."
             )
 
-        # 9. Return response
-        return {
-            "message": "Contract uploaded successfully",
-            "contract_id": str(result.inserted_id),
-            "filename": original_filename,
-            "stored_filename": unique_name,
-            "size_bytes": file_size,
-            "extracted_text": parsed,
-            "status": "uploaded"
-        }
+        # 9. Return only public fields (never the extracted text or stored path)
+        return ContractUploadResponse(
+            message="Contract uploaded successfully",
+            contract_id=str(result.inserted_id),
+            filename=original_filename,
+            size_bytes=file_size,
+            sha256=sha256,
+            created_at=created_at,
+            status="uploaded",
+        )
 
     except HTTPException:
         if file_path is not None:
@@ -196,18 +238,21 @@ def upload_contract(file: UploadFile = File(...)):
         file.file.close()
 
 
-@router.get("/")
-def list_contracts():
-    """List all uploaded contracts from MongoDB."""
+@router.get("/", response_model=ContractListResponse)
+async def list_contracts():
+    """List all uploaded contracts, newest first."""
 
     try:
         contracts = []
+        cursor = get_contracts_collection().find(
+            {},
+            _INTERNAL_CONTRACT_FIELDS,
+        ).sort("created_at", -1)
 
-        for doc in contracts_collection.find({}, {"text_content": 0}):
-            doc["_id"] = str(doc["_id"])
-            contracts.append(doc)
+        async for doc in cursor:
+            contracts.append(_public_contract(doc))
 
-        return {"contracts": contracts}
+        return ContractListResponse(contracts=contracts)
 
     except PyMongoError:
         logger.exception("Failed to retrieve contracts")
@@ -218,9 +263,9 @@ def list_contracts():
         )
 
 
-@router.get("/{contract_id}")
-def get_contract(contract_id: str):
-    """Get a specific contract by ID."""
+@router.get("/{contract_id}", response_model=ContractPublic)
+async def get_contract(contract_id: str):
+    """Get a specific contract by ID, returning public fields only."""
 
     # Validate MongoDB ObjectId
     if not ObjectId.is_valid(contract_id):
@@ -230,9 +275,9 @@ def get_contract(contract_id: str):
         )
 
     try:
-        # Convert string ID into MongoDB ObjectId
-        contract = contracts_collection.find_one(
-            {"_id": ObjectId(contract_id)}
+        contract = await get_contracts_collection().find_one(
+            {"_id": ObjectId(contract_id)},
+            _INTERNAL_CONTRACT_FIELDS,
         )
 
         if contract is None:
@@ -241,10 +286,7 @@ def get_contract(contract_id: str):
                 detail="Contract not found."
             )
 
-        # Convert ObjectId into string for JSON response
-        contract["_id"] = str(contract["_id"])
-
-        return contract
+        return _public_contract(contract)
 
     except PyMongoError:
         logger.exception("Failed to retrieve contract")

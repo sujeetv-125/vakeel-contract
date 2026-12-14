@@ -48,7 +48,6 @@ pydantic_core==2.50.5
 Pygments==2.21.0
 pymongo==4.20.3
 pypdf==7.3.1
-PyPDF2==3.0.1
 python-dotenv==1.2.4
 python-multipart==0.0.34
 PyYAML==6.0.4

@@ -323,7 +323,36 @@ An analysis result can have one of two statuses:
 - **`complete`** — all requested analysis sections succeeded.
 - **`partial`** — at least one requested section succeeded, but one or more sections failed. Failure details are included in the result's `errors` field.
 
-The result also includes the model used, analysis timestamp, duration, usage statistics, and any verification warnings. The current persistence behavior keeps one saved analysis document per contract; a later successful run replaces the earlier saved analysis for that contract.
+The result also includes the model used, analysis timestamp, duration, usage statistics, and any verification warnings. The current persistence behavior keeps one saved analysis document per contract; each successful run merges only the analysis sections it requested, so earlier results for other analysis types are preserved.
+
+The public analysis response also exposes `last_run` (requested sections, latest-run status, model, timestamp, duration, per-run errors and usage) and `section_updated_at`. Top-level `errors` contains the outstanding error per section; a successful partial run clears only its own section's error. Internal run IDs, fencing tokens, lease timestamps and MongoDB `_id` are never returned.
+
+### Analysis locking and fencing
+
+Lease ownership and the saved analysis sections are stored in the same MongoDB document. Claiming a lease increments an `analysis_fence`; every result write is a single conditional `find_one_and_update` that requires the canonical contract ID, current run ID, current fence and an unexpired lease. A run that loses ownership therefore cannot write results or release a newer run's lock. Heartbeats extend only the current owner's lease.
+
+Lease comparisons use the application's UTC clock. Deployments should keep hosts synchronized with NTP; all ownership checks are atomic even if the clock drifts, but a large skew can shorten or lengthen a lease.
+
+### Analysis data migration
+
+Analysis keys are canonical lowercase ObjectId strings. Existing mixed-case analysis documents are detected but never changed automatically at startup. Two utility functions in `app.database` support a controlled migration:
+
+- `preflight_analysis_contract_ids(collection)` reports canonical, non-canonical, colliding, missing and invalid IDs without writing.
+- `normalize_analysis_contract_ids(collection, apply=True)` updates only non-colliding mixed-case IDs and reports failures/collisions.
+
+If duplicate analysis documents exist for the same `contract_id`, startup fails with `AnalysisIndexError` until they are backed up and resolved manually. Documents are never merged or deleted automatically. If mixed-case variants collide, resolve them manually before normalizing; do not delete one blindly.
+
+Manual migration procedure:
+
+1. Back up the `analysis` collection.
+2. Run `preflight_analysis_contract_ids()` and inspect `non_canonical`, `collisions` and `missing_or_invalid`.
+3. For each collision, compare the documents manually and decide which result to retain; this project does not merge or delete them for you.
+4. After collisions are resolved, run `normalize_analysis_contract_ids(..., apply=True)` and review `normalized`/`failed`.
+5. Restart the application. Startup must report `unique_analysis_index=True`.
+
+### Public contract response compatibility
+
+Contract responses now include both `id` and `_id` (the previous public identifier alias). The following previous fields are intentionally removed because they expose internals: `file_path`, `stored_filename`, `text_content` and `extracted_text`. Analysis lock fields are also excluded.
 
 ## Current Limitations
 
@@ -336,11 +365,11 @@ This repository is an early backend implementation. The following capabilities a
 - Contract deletion, user-managed file downloads, and a complete document lifecycle.
 - Pagination and advanced filtering for the contract list.
 - Contract comparison and analysis version history.
-- Automated tests and continuous integration workflows.
+- Comprehensive end-to-end test coverage; the repository includes unit regression tests for the upload, persistence, locking, index and configuration behavior.
 - Production deployment configuration, monitoring, and backup procedures.
 - Comprehensive verification of every AI-generated risk, explanation, and summary claim. Current quotation matching is a limited warning check, not proof that every finding is grounded.
 
-The current analysis endpoint uses synchronous PyMongo operations within an asynchronous route. This should be addressed before increasing concurrent API traffic.
+The contract API returns an explicit public field allowlist. Internal storage paths, extracted contract text and analysis lease fields are not included in contract responses.
 
 ## Security and Privacy Notice
 
@@ -349,7 +378,7 @@ The current analysis endpoint uses synchronous PyMongo operations within an asyn
 Important considerations:
 
 - The current API has no authentication or authorization. Anyone who can reach it may be able to upload, list, retrieve, or analyze contracts.
-- The current contract retrieval response is not yet restricted to a safe public response schema and may include internal document fields. The upload response also includes extracted document text.
+- Contract upload, list and retrieval responses use an explicit public field allowlist; extracted contract text and server-side file paths are not returned.
 - Uploaded files are stored on the local filesystem, while extracted text and contract metadata are stored in MongoDB.
 - Contract text is sent to the configured Gemini API for analysis. Review Google's current Gemini API data-use terms and your organization's privacy obligations before sending any sensitive document.
 - The included Docker Compose credentials are examples for local development only. Do not reuse them in a deployed environment.

@@ -60,6 +60,7 @@ from google.genai import errors, types
 from pydantic import BaseModel, ValidationError
 
 try:  # works both as a package module and as a flat script folder
+    from app.config import get_settings as get_app_settings
     from .prompt import SYSTEM_INSTRUCTION, build_prompt
     from .schemas import (
         RESPONSE_SCHEMAS,
@@ -69,6 +70,10 @@ try:  # works both as a package module and as a flat script folder
         UsageStats,
     )
 except ImportError:  # pragma: no cover
+    try:
+        from app.config import get_settings as get_app_settings
+    except ImportError:
+        get_app_settings = None
     from prompt import SYSTEM_INSTRUCTION, build_prompt
     from schemas import (
         RESPONSE_SCHEMAS,
@@ -146,6 +151,24 @@ class Settings:
 
     @classmethod
     def from_env(cls) -> "Settings":
+        if get_app_settings is not None:
+            config = get_app_settings()
+            return cls(
+                api_key=config.gemini_api_key_value,
+                model=config.gemini_model,
+                timeout_seconds=config.gemini_timeout_seconds,
+                max_retries=config.gemini_max_retries,
+                max_output_tokens=config.gemini_max_output_tokens,
+                max_input_chars=config.gemini_max_input_chars,
+                max_concurrency=config.gemini_max_concurrency,
+                store=config.gemini_store,
+                rpm=config.gemini_rpm,
+                tpm=config.gemini_tpm,
+                fallback_model=config.gemini_fallback_model,
+                thinking_level=config.gemini_thinking_level,
+            )
+
+        # Standalone-script fallback: keep the same environment variable names.
         return cls(
             api_key=os.getenv("GEMINI_API_KEY") or os.getenv("GOOGLE_API_KEY"),
             model=os.getenv("GEMINI_MODEL", DEFAULT_MODEL),
@@ -160,6 +183,25 @@ class Settings:
             fallback_model=(os.getenv("GEMINI_FALLBACK_MODEL") or "").strip() or None,
             thinking_level=(os.getenv("GEMINI_THINKING_LEVEL") or "").strip() or None,
         )
+
+
+_analysis_settings: Settings | None = None
+
+
+def get_analysis_settings() -> Settings:
+    """Return the cached analysis settings shared by all requests."""
+
+    global _analysis_settings
+    if _analysis_settings is None:
+        _analysis_settings = Settings.from_env()
+    return _analysis_settings
+
+
+def reset_settings() -> None:
+    """Drop the cached analysis settings (used by tests and tooling)."""
+
+    global _analysis_settings
+    _analysis_settings = None
 
 
 _client: genai.Client | None = None
@@ -516,7 +558,7 @@ async def analyze_contract(
         InvalidContractInput:  bad id/text; nothing was sent.
         ContractAnalysisError: every requested analysis failed.
     """
-    settings = settings or Settings.from_env()
+    settings = settings or get_analysis_settings()
     text = _validate_input(contract_id, text_content, settings)
     requested = list(dict.fromkeys(AnalysisType(t) for t in (analysis_types or AnalysisType)))
     if not requested:
