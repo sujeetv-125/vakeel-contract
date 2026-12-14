@@ -1,14 +1,36 @@
 # secrets
 .env
+.env.*
+!.env.example
+
+# virtual environments
+.venv/
+venv/
+env/
 
 # python
-venv/
 __pycache__/
-*.pyc
+*.py[cod]
+*.pyo
+*.pyd
+*.egg-info/
+
+# test / type-check / lint caches
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
 
 # runtime data (uploaded contracts, MongoDB files)
 uploads/
 data/
 
-# editor
+# editor and OS files
 .vscode/
+.idea/
+.DS_Store
+Thumbs.db
+*.swp
+*.swo
+*~

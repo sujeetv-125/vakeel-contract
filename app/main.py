@@ -2,16 +2,23 @@ from contextlib import asynccontextmanager
 
 from fastapi import FastAPI
 
-from app.database import init_db, close_db
+from app.database import close_db, init_db
+from app.logging_config import configure_logging
+from app.middleware import RequestIdMiddleware
 from app.routes.analysis import router as analysis_router
 from app.routes.contracts import router as contracts_router
 
 
+configure_logging()
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    init_db()      # runs on startup
-    yield
-    close_db()     # runs on shutdown
+    await init_db()      # runs on startup
+    try:
+        yield
+    finally:
+        await close_db()  # runs on shutdown
 
 
 app = FastAPI(
@@ -20,6 +27,8 @@ app = FastAPI(
     version="1.0.0",
     lifespan=lifespan,
 )
+
+app.add_middleware(RequestIdMiddleware)
 
 
 @app.get("/")
