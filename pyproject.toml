@@ -1,0 +1,51 @@
+# Tool configuration only. Dependencies live in requirements.txt (runtime, pinned)
+# and requirements-dev.txt (tests and linters).
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+filterwarnings = ["error::pytest.PytestUnraisableExceptionWarning"]
+
+[tool.coverage.run]
+source = ["app"]
+branch = true
+
+[tool.coverage.report]
+show_missing = true
+skip_covered = false
+exclude_also = ["if __name__ == .__main__.:", "pragma: no cover"]
+
+[tool.ruff]
+target-version = "py311"
+line-length = 110
+extend-exclude = ["data", "uploads"]
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "B", "UP", "S", "ASYNC"]
+ignore = [
+    "E501",   # long lines: formatting is not enforced
+    "S101",   # assert is fine (tests)
+    "UP007",  # keep Optional[...] where models already use it
+    "UP045",
+    "UP017",  # timezone.utc is used throughout; datetime.UTC is equivalent
+    "UP035",
+    "UP006",
+    "B008",   # FastAPI idiom: File(...), Query(...), Depends(...) in defaults
+    "UP042",  # (str, Enum) keeps str() output stable for API consumers
+]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/*" = ["S105", "S106", "S108", "S311", "B011", "B017", "ASYNC110", "S104"]
+
+[tool.mypy]
+python_version = "3.11"
+plugins = ["pydantic.mypy"]
+ignore_missing_imports = true
+warn_unused_ignores = true
+check_untyped_defs = true
+files = ["app"]
+
+[tool.pydantic-mypy]
+init_forbid_extra = false
+init_typed = false

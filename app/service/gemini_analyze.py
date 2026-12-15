@@ -1,7 +1,7 @@
 """
 Contract analysis with Gemini.
 
-    from gemini_analyze import analyze_contract
+    from app.service.gemini_analyze import analyze_contract
 
     result = await analyze_contract("C-1042", contract_text)
     result.risks.overall_risk_level      # Severity.HIGH
@@ -35,20 +35,16 @@ Configuration (environment variables, all optional except the key):
   GEMINI_STORE                      "true"/"false" to set per-request logging; unset = project default
 
 Free tier: one contract = up to 4 requests (general, clauses, risks, summary), and the contract text
-is sent with each one. With 20 requests/day that is about 5 contracts/day; run fewer analyses with
---types (e.g. "risks summary") to stretch it. Free-tier prompts may be used by Google to improve its
+is sent with each one. With 20 requests/day that is about 5 contracts/day; request fewer analysis
+types (e.g. risks + summary) to stretch it. A command-line runner lives in scripts/analyze_contract.py. Free-tier prompts may be used by Google to improve its
 products, so test with sample or public contracts, not confidential ones. Check the limits your
 project really has on the "Rate limit" page in Google AI Studio and set GEMINI_RPM / GEMINI_TPM to match.
 """
 
-import argparse
 import asyncio
-import json
 import logging
-import os
 import random
 import re
-import sys
 import time
 from collections import deque
 from dataclasses import dataclass
@@ -59,33 +55,19 @@ from google import genai
 from google.genai import errors, types
 from pydantic import BaseModel, ValidationError
 
-try:  # works both as a package module and as a flat script folder
-    from app.config import get_settings as get_app_settings
-    from .prompt import SYSTEM_INSTRUCTION, build_prompt
-    from .schemas import (
-        RESPONSE_SCHEMAS,
-        AnalysisStatus,
-        AnalysisType,
-        ContractAnalysis,
-        UsageStats,
-    )
-except ImportError:  # pragma: no cover
-    try:
-        from app.config import get_settings as get_app_settings
-    except ImportError:
-        get_app_settings = None
-    from prompt import SYSTEM_INSTRUCTION, build_prompt
-    from schemas import (
-        RESPONSE_SCHEMAS,
-        AnalysisStatus,
-        AnalysisType,
-        ContractAnalysis,
-        UsageStats,
-    )
+from app.config import DEFAULT_GEMINI_MODEL, get_settings as get_app_settings
+from app.service.prompt import PROMPT_VERSION, SYSTEM_INSTRUCTION, build_prompt
+from app.service.schemas import (
+    RESPONSE_SCHEMAS,
+    AnalysisStatus,
+    AnalysisType,
+    ContractAnalysis,
+    UsageStats,
+)
 
 logger = logging.getLogger(__name__)
 
-DEFAULT_MODEL = "gemini-3.8-flash"
+DEFAULT_MODEL = DEFAULT_GEMINI_MODEL
 MIN_CONTRACT_CHARS = 50
 CHARS_PER_TOKEN = 3.5  # conservative: real English legal text is nearer 4-4.5 chars/token
 PROMPT_OVERHEAD_TOKENS = 1_200  # system instruction + analysis instructions around the contract
@@ -126,13 +108,6 @@ class ModelResponseError(ContractAnalysisError):
 # --------------------------------------------------------------------------- #
 # Settings
 # --------------------------------------------------------------------------- #
-def _env_bool(name: str) -> bool | None:
-    raw = os.getenv(name)
-    if raw is None or raw.strip() == "":
-        return None
-    return raw.strip().lower() in {"1", "true", "yes", "on"}
-
-
 @dataclass(frozen=True)
 class Settings:
     api_key: str | None = None
@@ -151,37 +126,22 @@ class Settings:
 
     @classmethod
     def from_env(cls) -> "Settings":
-        if get_app_settings is not None:
-            config = get_app_settings()
-            return cls(
-                api_key=config.gemini_api_key_value,
-                model=config.gemini_model,
-                timeout_seconds=config.gemini_timeout_seconds,
-                max_retries=config.gemini_max_retries,
-                max_output_tokens=config.gemini_max_output_tokens,
-                max_input_chars=config.gemini_max_input_chars,
-                max_concurrency=config.gemini_max_concurrency,
-                store=config.gemini_store,
-                rpm=config.gemini_rpm,
-                tpm=config.gemini_tpm,
-                fallback_model=config.gemini_fallback_model,
-                thinking_level=config.gemini_thinking_level,
-            )
+        """Build the analysis settings from the validated application settings."""
 
-        # Standalone-script fallback: keep the same environment variable names.
+        config = get_app_settings()
         return cls(
-            api_key=os.getenv("GEMINI_API_KEY") or os.getenv("GOOGLE_API_KEY"),
-            model=os.getenv("GEMINI_MODEL", DEFAULT_MODEL),
-            timeout_seconds=float(os.getenv("GEMINI_TIMEOUT_SECONDS", "180")),
-            max_retries=int(os.getenv("GEMINI_MAX_RETRIES", "2")),
-            max_output_tokens=int(os.getenv("GEMINI_MAX_OUTPUT_TOKENS", "16384")),
-            max_input_chars=int(os.getenv("GEMINI_MAX_INPUT_CHARS", "2000000")),
-            max_concurrency=int(os.getenv("GEMINI_MAX_CONCURRENCY", "4")),
-            store=_env_bool("GEMINI_STORE"),
-            rpm=int(os.getenv("GEMINI_RPM", "5")),
-            tpm=int(os.getenv("GEMINI_TPM", "250000")),
-            fallback_model=(os.getenv("GEMINI_FALLBACK_MODEL") or "").strip() or None,
-            thinking_level=(os.getenv("GEMINI_THINKING_LEVEL") or "").strip() or None,
+            api_key=config.gemini_api_key_value,
+            model=config.gemini_model,
+            timeout_seconds=config.gemini_timeout_seconds,
+            max_retries=config.gemini_max_retries,
+            max_output_tokens=config.gemini_max_output_tokens,
+            max_input_chars=config.gemini_max_input_chars,
+            max_concurrency=config.gemini_max_concurrency,
+            store=config.gemini_store,
+            rpm=config.gemini_rpm,
+            tpm=config.gemini_tpm,
+            fallback_model=config.gemini_fallback_model,
+            thinking_level=config.gemini_thinking_level,
         )
 
 
@@ -317,7 +277,7 @@ def _retry_delay(exc: BaseException, attempt: int, settings: Settings) -> float:
         # A per-minute limit only clears when the 60 s window moves on, so a 1-2 s wait is pointless.
         _, hinted = _quota_info(exc)
         delay = min(120.0, hinted + 1.0) if hinted else min(65.0, 20.0 * (attempt + 1))
-    return delay + random.uniform(0, settings.retry_base_delay)
+    return delay + random.uniform(0, settings.retry_base_delay)  # noqa: S311 - retry jitter, not security
 
 
 # --------------------------------------------------------------------------- #
@@ -407,11 +367,11 @@ def _is_retryable(exc: BaseException) -> bool:
 
 
 def _describe(exc: BaseException) -> str:
+    """Detailed description for server logs. May contain provider error text."""
     if _is_daily_quota(exc):
         return (
-            "Daily request quota used up for this model. It resets at midnight Pacific time "
-            "(about 1:30 PM IST in winter, 12:30 PM in summer). Wait, set GEMINI_FALLBACK_MODEL, "
-            "or enable billing in Google AI Studio."
+            "Daily request quota used up for this model. The Gemini daily quota resets at "
+            "midnight Pacific time. Wait, set GEMINI_FALLBACK_MODEL, or enable billing."
         )
     if isinstance(exc, errors.APIError):
         return f"Gemini API error {exc.code}: {getattr(exc, 'message', None) or exc}"
@@ -420,6 +380,25 @@ def _describe(exc: BaseException) -> str:
     if _is_transport_error(exc):
         return f"Network error ({exc.__class__.__name__}): {exc}"
     return str(exc) or exc.__class__.__name__
+
+
+def _public_message(exc: BaseException) -> str:
+    """Client-safe description: never echoes provider error bodies or internals."""
+    if _is_daily_quota(exc):
+        return "The daily model quota is used up. Try again after it resets."
+    if isinstance(exc, errors.APIError):
+        if exc.code == 429:
+            return "The model provider is rate limiting requests. Try again shortly."
+        if exc.code in {500, 502, 503, 504}:
+            return f"The model provider is temporarily unavailable (HTTP {exc.code})."
+        return f"The model provider rejected the request (HTTP {exc.code})."
+    if isinstance(exc, asyncio.TimeoutError):
+        return "The model request timed out."
+    if _is_transport_error(exc):
+        return "A network error occurred while contacting the model provider."
+    if isinstance(exc, ContractAnalysisError):
+        return str(exc)  # our own messages: safe by construction
+    return "An unexpected error occurred during analysis."
 
 
 async def _run_analysis(
@@ -593,10 +572,10 @@ async def analyze_contract(
     failures: dict[str, str] = {}
     usage = UsageStats()
     models_used: list[str] = []
-    for analysis_type, outcome in zip(requested, outcomes):
+    for analysis_type, outcome in zip(requested, outcomes, strict=True):
         if isinstance(outcome, BaseException):
-            failures[analysis_type.value] = _describe(outcome)
-            logger.error("contract=%s analysis=%s failed: %s", contract_id, analysis_type.value, failures[analysis_type.value])
+            failures[analysis_type.value] = _public_message(outcome)
+            logger.error("contract=%s analysis=%s failed: %s", contract_id, analysis_type.value, _describe(outcome))
         else:
             parsed, meta, model_used = outcome
             models_used.append(model_used)
@@ -625,52 +604,10 @@ async def analyze_contract(
         errors=failures,
         warnings=warnings,
         usage=usage,
+        prompt_version=PROMPT_VERSION,
     )
     logger.info(
         "contract=%s done status=%s seconds=%.1f tokens=%d",
         contract_id, analysis.status.value, analysis.duration_seconds, usage.total_tokens,
     )
     return analysis
-
-
-# --------------------------------------------------------------------------- #
-# Command line:  python gemini_analyze.py contract.txt --types risks summary
-# --------------------------------------------------------------------------- #
-async def _cli(argv: list[str]) -> int:
-    parser = argparse.ArgumentParser(description="Analyze a contract text file with Gemini.")
-    parser.add_argument("file", help="Path to a UTF-8 text file containing the contract.")
-    parser.add_argument("--id", default=None, help="Contract id (default: file name).")
-    parser.add_argument("--types", nargs="+", choices=[t.value for t in AnalysisType], help="Analyses to run (default: all).")
-    parser.add_argument("--perspective", help='Assess risk for this party, e.g. "the Client".')
-    parser.add_argument("--out", help="Write JSON here instead of stdout.")
-    args = parser.parse_args(argv)
-
-    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
-    with open(args.file, encoding="utf-8") as fh:
-        text = fh.read()
-
-    try:
-        result = await analyze_contract(
-            args.id or os.path.basename(args.file), text, args.types, perspective=args.perspective
-        )
-    except ContractAnalysisError as exc:
-        print(f"Error: {exc}", file=sys.stderr)
-        for name, message in exc.errors_by_analysis.items():
-            print(f"  - {name}: {message}", file=sys.stderr)
-        return 1
-    finally:
-        close = getattr(getattr(_client, "aio", None), "aclose", None)
-        if close is not None:
-            await close()
-
-    payload = json.dumps(result.model_dump(mode="json"), indent=2, ensure_ascii=False)
-    if args.out:
-        with open(args.out, "w", encoding="utf-8") as fh:
-            fh.write(payload)
-    else:
-        print(payload)
-    return 0
-
-
-if __name__ == "__main__":
-    sys.exit(asyncio.run(_cli(sys.argv[1:])))

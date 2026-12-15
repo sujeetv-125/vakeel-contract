@@ -1,17 +1,33 @@
 import asyncio
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timezone
 import logging
 from typing import Any
 import uuid
 
 from bson import ObjectId
-from fastapi import APIRouter, HTTPException, Query
+from fastapi import APIRouter, Depends, HTTPException, Query, Response
 from pymongo import ReturnDocument
 from pymongo.errors import DuplicateKeyError, PyMongoError
 
-from app.database import get_analysis_collection, get_contracts_collection
-from app.models import AnalysisPublic
+from app.config import get_settings
+from app.database import (
+    active_lease_expression,
+    find_active_analysis_lock,
+    get_analysis_collection,
+    get_contracts_collection,
+    lease_deadline_expression,
+    legacy_lease_expression,
+    stale_lease_expression,
+)
+from app.models import (
+    AnalysisJobAccepted,
+    AnalysisJobRequest,
+    AnalysisPublic,
+    AnalysisStatusPublic,
+)
+from app.ratelimit import limit_analysis, limit_requests
+from app.security import OwnerId, authenticated_owner, owner_filter
 from app.service.gemini_analyze import (
     ContractAnalysisError,
     InvalidContractInput,
@@ -23,6 +39,7 @@ from app.service.schemas import AnalysisType, ContractAnalysis
 router = APIRouter(
     prefix="/analysis",
     tags=["analysis"],
+    dependencies=[Depends(authenticated_owner), Depends(limit_requests)],
 )
 
 logger = logging.getLogger(__name__)
@@ -38,7 +55,10 @@ ANALYSIS_LEASE_SECONDS = 120
 ANALYSIS_LEASE_RENEW_INTERVAL = 30
 ANALYSIS_LEASE_MILLISECONDS = ANALYSIS_LEASE_SECONDS * 1000
 
-_LEASE_FIELD = "analysis_lease_expires_at"
+_RESULT_SECTIONS = tuple(analysis_type.value for analysis_type in AnalysisType)
+
+# Strong references to running background jobs (asyncio only keeps weak ones).
+_background_tasks: set[asyncio.Task] = set()
 
 
 class AnalysisLeaseLost(Exception):
@@ -57,6 +77,9 @@ class AnalysisLease:
     contract_id: str
     run_id: str
     fence: int
+    # True when earlier results already exist, so a failed re-run must not mark
+    # the whole contract as "failed".
+    had_results: bool = False
 
 
 def _object_id(contract_id: str) -> ObjectId:
@@ -71,56 +94,7 @@ def _canonical_contract_id(contract_id: str) -> str:
     return str(_object_id(contract_id))
 
 
-def _active_lease_expression(field: str = _LEASE_FIELD) -> dict[str, Any]:
-    """MongoDB expression: a real date lease that has not expired yet."""
-
-    reference = f"${field}"
-    return {
-        "$and": [
-            {"$eq": [{"$type": reference}, "date"]},
-            {"$gt": [reference, "$$NOW"]},
-        ]
-    }
-
-
-def _expired_or_missing_lease_expression(
-    field: str = _LEASE_FIELD,
-) -> dict[str, Any]:
-    """MongoDB expression: no lease, a null lease, or an expired date lease."""
-
-    reference = f"${field}"
-    return {
-        "$or": [
-            {"$eq": [{"$ifNull": [reference, None]}, None]},
-            {
-                "$and": [
-                    {"$eq": [{"$type": reference}, "date"]},
-                    {"$lte": [reference, "$$NOW"]},
-                ]
-            },
-        ]
-    }
-
-
-def _legacy_lease_expression(field: str = _LEASE_FIELD) -> dict[str, Any]:
-    """MongoDB expression: the lease is absent, null, or not a date."""
-
-    reference = f"${field}"
-    return {
-        "$or": [
-            {"$eq": [{"$ifNull": [reference, None]}, None]},
-            {"$ne": [{"$type": reference}, "date"]},
-        ]
-    }
-
-
-def _lease_deadline_expression() -> dict[str, Any]:
-    """MongoDB aggregation expression for ``now + lease duration``."""
-
-    return {"$add": ["$$NOW", ANALYSIS_LEASE_MILLISECONDS]}
-
-
-async def _contract_lock_state(oid: ObjectId) -> str:
+async def _contract_lock_state(oid: ObjectId, owner_id: str | None = None) -> str:
     """Classify the legacy lock mirror on the contract document server-side.
 
     The analysis document is authoritative for ownership.  This check keeps the
@@ -130,12 +104,14 @@ async def _contract_lock_state(oid: ObjectId) -> str:
     """
 
     contracts = get_contracts_collection()
-    contract = await contracts.find_one({"_id": oid}, {"_id": 1, "status": 1})
+    contract = await contracts.find_one(
+        {"_id": oid, **owner_filter(owner_id)}, {"_id": 1, "status": 1}
+    )
     if contract is None:
         return "missing"
 
     active = await contracts.find_one(
-        {"_id": oid, "$expr": _active_lease_expression()},
+        {"_id": oid, "$expr": active_lease_expression()},
         {"_id": 1},
     )
     if active is not None:
@@ -148,7 +124,7 @@ async def _contract_lock_state(oid: ObjectId) -> str:
             {
                 "_id": oid,
                 "status": "in_progress",
-                "$expr": _legacy_lease_expression(),
+                "$expr": legacy_lease_expression(),
             },
             {"_id": 1},
         )
@@ -176,7 +152,7 @@ def _claim_update_pipeline(run_id: str) -> list[dict[str, Any]]:
     ``analysis_run_id`` belongs to this attempt.
     """
 
-    available = _expired_or_missing_lease_expression()
+    available = stale_lease_expression()
     return [
         {
             "$set": {
@@ -189,7 +165,7 @@ def _claim_update_pipeline(run_id: str) -> list[dict[str, Any]]:
                 "analysis_lease_expires_at": {
                     "$cond": [
                         available,
-                        _lease_deadline_expression(),
+                        lease_deadline_expression(ANALYSIS_LEASE_MILLISECONDS),
                         "$analysis_lease_expires_at",
                     ]
                 },
@@ -210,6 +186,7 @@ async def _claim_analysis_lock(
     oid: ObjectId | None = None,
     *,
     now: datetime | None = None,
+    owner_id: str | None = None,
 ) -> AnalysisLease:
     """Atomically claim a lease in the analysis document and return its fence.
 
@@ -225,7 +202,7 @@ async def _claim_analysis_lock(
     canonical_id = str(oid)
 
     try:
-        state = await _contract_lock_state(oid)
+        state = await _contract_lock_state(oid, owner_id)
     except PyMongoError as exc:
         raise _database_unavailable("Failed to inspect the contract lock", exc) from exc
 
@@ -276,6 +253,10 @@ async def _claim_analysis_lock(
                 contract_id=canonical_id,
                 run_id=run_id,
                 fence=int(document.get("analysis_fence") or 1),
+                had_results=any(
+                    isinstance(document.get(section), dict)
+                    for section in _RESULT_SECTIONS
+                ),
             )
             await _mirror_contract_lock(lease, document)
             return lease
@@ -290,7 +271,7 @@ async def _claim_analysis_lock(
             active = await analysis.find_one(
                 {
                     "contract_id": canonical_id,
-                    "$expr": _active_lease_expression(),
+                    "$expr": active_lease_expression(),
                 },
                 {"_id": 1},
             )
@@ -368,9 +349,9 @@ async def _renew_analysis_lock(lease: AnalysisLease) -> None:
                     "contract_id": lease.contract_id,
                     "analysis_run_id": lease.run_id,
                     "analysis_fence": lease.fence,
-                    "$expr": _active_lease_expression(),
+                    "$expr": active_lease_expression(),
                 },
-                [{"$set": {"analysis_lease_expires_at": _lease_deadline_expression()}}],
+                [{"$set": {"analysis_lease_expires_at": lease_deadline_expression(ANALYSIS_LEASE_MILLISECONDS)}}],
             )
         except PyMongoError:
             logger.exception(
@@ -395,7 +376,7 @@ async def _renew_analysis_lock(lease: AnalysisLease) -> None:
                     "analysis_run_id": lease.run_id,
                     "analysis_fence": lease.fence,
                 },
-                [{"$set": {"analysis_lease_expires_at": _lease_deadline_expression()}}],
+                [{"$set": {"analysis_lease_expires_at": lease_deadline_expression(ANALYSIS_LEASE_MILLISECONDS)}}],
             )
         except PyMongoError:
             logger.exception(
@@ -405,8 +386,38 @@ async def _renew_analysis_lock(lease: AnalysisLease) -> None:
             )
 
 
-async def _release_analysis_lock(lease: AnalysisLease, status: str) -> bool:
-    """Release only this run/fence; never clear a newer run's lock."""
+def _failure_document(message: str, errors: dict[str, str] | None = None) -> dict[str, Any]:
+    """Sanitized description of a failed run, stored next to the lease release."""
+
+    return {
+        "message": message,
+        "errors": {str(key): str(value) for key, value in (errors or {}).items()},
+        "occurred_at": datetime.now(timezone.utc),
+    }
+
+
+async def _release_analysis_lock(
+    lease: AnalysisLease,
+    status: str,
+    failure: dict[str, Any] | None = None,
+) -> bool:
+    """Release only this run/fence; never clear a newer run's lock.
+
+    The failure record (or its removal after a success) is written in the same
+    atomic update that clears the lease.
+    """
+
+    update: dict[str, Any] = {
+        "$unset": {
+            "analysis_run_id": "",
+            "analysis_started_at": "",
+            "analysis_lease_expires_at": "",
+        }
+    }
+    if failure is None:
+        update["$unset"]["last_failure"] = ""
+    else:
+        update["$set"] = {"last_failure": failure}
 
     try:
         result = await get_analysis_collection().update_one(
@@ -415,13 +426,7 @@ async def _release_analysis_lock(lease: AnalysisLease, status: str) -> bool:
                 "analysis_run_id": lease.run_id,
                 "analysis_fence": lease.fence,
             },
-            {
-                "$unset": {
-                    "analysis_run_id": "",
-                    "analysis_started_at": "",
-                    "analysis_lease_expires_at": "",
-                }
-            },
+            update,
         )
     except PyMongoError:
         logger.exception(
@@ -517,6 +522,7 @@ def _analysis_update(
         "analyzed_at": document["analyzed_at"],
         "duration_seconds": document["duration_seconds"],
         "usage": document["usage"],
+        "prompt_version": document.get("prompt_version"),
         "last_run": {
             "run_id": lease.run_id,
             "fence": lease.fence,
@@ -527,6 +533,7 @@ def _analysis_update(
             "duration_seconds": document["duration_seconds"],
             "errors": run_errors,
             "usage": document["usage"],
+            "prompt_version": document.get("prompt_version"),
         },
     }
     unset_fields: dict[str, str] = {}
@@ -576,7 +583,7 @@ async def _save_analysis(
                 "contract_id": lease.contract_id,
                 "analysis_run_id": lease.run_id,
                 "analysis_fence": lease.fence,
-                "$expr": _active_lease_expression(),
+                "$expr": active_lease_expression(),
             },
             update,
             return_document=ReturnDocument.AFTER,
@@ -599,30 +606,12 @@ async def _save_analysis(
     return document
 
 
-@router.post("/analyze/{contract_id}", response_model=AnalysisPublic)
-async def analyze(
-    contract_id: str,
-    types: list[AnalysisType] | None = Query(
-        default=None,
-        description="Which analyses to run. Default: all four. Each one costs 1 free-tier request.",
-    ),
-    perspective: str | None = Query(
-        default=None,
-        max_length=120,
-        description='Assess risk for this party, e.g. "the Client".',
-    ),
-):
-    """Analyze an uploaded contract with Gemini and save the result."""
+async def _load_contract_text(oid: ObjectId, owner_id: str | None) -> str:
+    """Load the extracted text of a contract the caller owns."""
 
-    oid = _object_id(contract_id)
-    canonical_id = str(oid)
-    requested = list(dict.fromkeys(types or list(AnalysisType)))
-
-    # 1. Load the contract using the parsed ObjectId; the canonical string is
-    #    used for every analysis collection key and log identifier.
     try:
         contract = await get_contracts_collection().find_one(
-            {"_id": oid}, {"text_content": 1}
+            {"_id": oid, **owner_filter(owner_id)}, {"text_content": 1}
         )
     except PyMongoError as exc:
         raise _database_unavailable("Failed to load contract", exc) from exc
@@ -633,41 +622,51 @@ async def analyze(
     text = contract.get("text_content")
     if not text:
         raise HTTPException(status_code=400, detail="Contract has no text content.")
+    return text
 
-    # 2. Claim an atomic, fenced lease in the analysis document.
-    try:
-        lease = await _claim_analysis_lock(canonical_id, oid)
-    except HTTPException:
-        raise
-    except PyMongoError as exc:
-        raise _database_unavailable("Failed to claim the analysis lock", exc) from exc
+
+async def _execute_run(
+    lease: AnalysisLease,
+    text: str,
+    requested: list[AnalysisType],
+    perspective: str | None,
+) -> AnalysisPublic:
+    """Run Gemini, persist this run's sections, and always release the lease.
+
+    Failures are recorded (sanitized) in the same atomic update that releases the
+    lease, so ``GET /analysis/{id}/status`` can explain what went wrong even when
+    no HTTP client is waiting for the answer.
+    """
 
     renewal_task = asyncio.create_task(_renew_analysis_lock(lease))
-    release_status = "failed"
+    release_status = "processed" if lease.had_results else "failed"
+    failure: dict[str, Any] | None = None
 
     try:
-        # 3. Run Gemini (can take a while on the free tier: requests are paced).
+        # Run Gemini (can take a while on the free tier: requests are paced).
         try:
             result = await analyze_contract(
-                canonical_id, text, requested, perspective=perspective
+                lease.contract_id, text, requested, perspective=perspective
             )
         except InvalidContractInput as exc:
-            raise HTTPException(status_code=422, detail=str(exc))
+            failure = _failure_document(str(exc))
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
         except ContractAnalysisError as exc:
+            failure = _failure_document(str(exc), exc.errors_by_analysis)
             raise HTTPException(
                 status_code=502,
                 detail={"message": str(exc), "errors": exc.errors_by_analysis},
-            )
+            ) from exc
 
-        # 4. Persist this run's sections atomically.  If another run acquired
-        #    ownership (new run ID/fence, expired lease), this write is rejected
-        #    by MongoDB itself and returns no document.
+        # Persist this run's sections atomically.  If another run acquired
+        # ownership (new run ID/fence, expired lease), this write is rejected
+        # by MongoDB itself and returns no document.
         try:
             document = await _save_analysis(lease, result, requested)
-        except AnalysisLeaseLost:
+        except AnalysisLeaseLost as exc:
             logger.warning(
                 "contract=%s run=%s lost ownership before persistence; results discarded",
-                canonical_id,
+                lease.contract_id,
                 lease.run_id,
             )
             raise HTTPException(
@@ -676,18 +675,28 @@ async def analyze(
                     "This analysis lost its lease before the results could be "
                     "saved; the results were discarded."
                 ),
-            )
-        except AnalysisPersistenceError:
+            ) from exc
+        except AnalysisPersistenceError as exc:
+            failure = _failure_document("Analysis finished but could not be saved.")
             raise HTTPException(
                 status_code=503,
                 detail="Analysis finished but could not be saved.",
-            )
+            ) from exc
 
         release_status = "processed"
         # Make the public status correct even if the final lock release has a
         # transient failure.  The lease fields are cleared below.
         await _mark_contract_status(lease, "processed")
         return AnalysisPublic.from_document(document)
+
+    except asyncio.CancelledError:
+        failure = failure or _failure_document("The analysis was interrupted.")
+        raise
+    except HTTPException:
+        raise
+    except Exception:
+        failure = failure or _failure_document("An unexpected error occurred during analysis.")
+        raise
 
     finally:
         # Cleanup must always attempt the conditional release, even when the
@@ -701,27 +710,207 @@ async def analyze(
             except Exception:  # heartbeat failure must not skip lock release
                 logger.exception(
                     "contract=%s run=%s heartbeat task failed",
-                    canonical_id,
+                    lease.contract_id,
                     lease.run_id,
                 )
         finally:
             try:
-                await _release_analysis_lock(lease, release_status)
+                await _release_analysis_lock(lease, release_status, failure)
             except Exception:  # releases are best-effort; the lease expires
                 logger.exception(
                     "contract=%s run=%s failed to release the analysis lock",
-                    canonical_id,
+                    lease.contract_id,
                     lease.run_id,
                 )
 
 
-@router.get("/{contract_id}", response_model=AnalysisPublic)
-async def get_analysis(contract_id: str):
-    """Return the saved analysis for a contract using its canonical ID."""
+@router.post(
+    "/analyze/{contract_id}",
+    response_model=AnalysisPublic,
+    dependencies=[Depends(limit_analysis)],
+)
+async def analyze(
+    contract_id: str,
+    types: list[AnalysisType] | None = Query(
+        default=None,
+        description="Which analyses to run. Default: all four. Each one costs 1 free-tier request.",
+    ),
+    perspective: str | None = Query(
+        default=None,
+        max_length=120,
+        description='Assess risk for this party, e.g. "the Client".',
+    ),
+    owner_id: OwnerId = None,
+):
+    """Analyze a contract with Gemini and wait for the result.
 
-    canonical_id = _canonical_contract_id(contract_id)
+    This call blocks until every requested analysis finishes, which can take
+    minutes. Prefer ``POST /analysis/{contract_id}/jobs`` for anything long-running.
+    """
+
+    oid = _object_id(contract_id)
+    canonical_id = str(oid)
+    requested = list(dict.fromkeys(types or list(AnalysisType)))
+
+    text = await _load_contract_text(oid, owner_id)
 
     try:
+        lease = await _claim_analysis_lock(canonical_id, oid, owner_id=owner_id)
+    except HTTPException:
+        raise
+    except PyMongoError as exc:
+        raise _database_unavailable("Failed to claim the analysis lock", exc) from exc
+
+    return await _execute_run(lease, text, requested, perspective)
+
+
+async def _background_run(
+    lease: AnalysisLease,
+    text: str,
+    requested: list[AnalysisType],
+    perspective: str | None,
+) -> None:
+    """Run one analysis with nobody waiting; outcomes are persisted, not returned."""
+
+    try:
+        await _execute_run(lease, text, requested, perspective)
+        logger.info("contract=%s run=%s background analysis finished", lease.contract_id, lease.run_id)
+    except HTTPException as exc:
+        logger.warning(
+            "contract=%s run=%s background analysis ended with HTTP %s",
+            lease.contract_id,
+            lease.run_id,
+            exc.status_code,
+        )
+    except asyncio.CancelledError:
+        raise
+    except Exception:
+        logger.exception(
+            "contract=%s run=%s background analysis crashed",
+            lease.contract_id,
+            lease.run_id,
+        )
+
+
+@router.post(
+    "/{contract_id}/jobs",
+    status_code=202,
+    response_model=AnalysisJobAccepted,
+    dependencies=[Depends(limit_analysis)],
+)
+async def start_analysis_job(
+    contract_id: str,
+    body: AnalysisJobRequest | None = None,
+    response: Response = None,  # type: ignore[assignment]  # None only when called directly
+    owner_id: OwnerId = None,
+):
+    """Start an analysis in the background and return immediately (202).
+
+    Poll ``GET /analysis/{contract_id}/status`` for progress, then read the
+    result from ``GET /analysis/{contract_id}``.
+    """
+
+    body = body or AnalysisJobRequest()
+    oid = _object_id(contract_id)
+    canonical_id = str(oid)
+    requested = list(dict.fromkeys(body.types or list(AnalysisType)))
+
+    if len(_background_tasks) >= get_settings().max_concurrent_jobs:
+        raise HTTPException(
+            status_code=503,
+            detail="Too many analyses are running right now. Retry shortly.",
+            headers={"Retry-After": "30"},
+        )
+
+    text = await _load_contract_text(oid, owner_id)
+
+    try:
+        lease = await _claim_analysis_lock(canonical_id, oid, owner_id=owner_id)
+    except HTTPException:
+        raise
+    except PyMongoError as exc:
+        raise _database_unavailable("Failed to claim the analysis lock", exc) from exc
+
+    try:
+        task = asyncio.create_task(
+            _background_run(lease, text, requested, body.perspective),
+            name=f"analysis-{canonical_id}-{lease.run_id}",
+        )
+    except BaseException:
+        await _release_analysis_lock(lease, "processed" if lease.had_results else "failed")
+        raise
+    _background_tasks.add(task)
+    task.add_done_callback(_background_tasks.discard)
+
+    status_url = f"/analysis/{canonical_id}/status"
+    if response is not None:
+        response.headers["Location"] = status_url
+    return AnalysisJobAccepted(
+        contract_id=canonical_id,
+        requested_sections=requested,
+        status_url=status_url,
+        result_url=f"/analysis/{canonical_id}",
+    )
+
+
+async def shutdown_background_jobs(grace_period: float = 10.0) -> None:
+    """Give running jobs a moment to finish, then cancel them (their leases are released)."""
+
+    tasks = list(_background_tasks)
+    if not tasks:
+        return
+    _, pending = await asyncio.wait(tasks, timeout=grace_period)
+    for task in pending:
+        task.cancel()
+    if pending:
+        await asyncio.gather(*pending, return_exceptions=True)
+
+
+@router.get("/{contract_id}/status", response_model=AnalysisStatusPublic)
+async def get_analysis_status(contract_id: str, owner_id: OwnerId = None):
+    """Report whether an analysis is running, finished or failed."""
+
+    oid = _object_id(contract_id)
+    canonical_id = str(oid)
+
+    try:
+        contract = await get_contracts_collection().find_one(
+            {"_id": oid, **owner_filter(owner_id)}, {"_id": 1}
+        )
+        if contract is None:
+            raise HTTPException(status_code=404, detail="Contract not found.")
+
+        analysis = get_analysis_collection()
+        active = await find_active_analysis_lock(analysis, canonical_id)
+        document = await analysis.find_one(
+            {"contract_id": canonical_id},
+            {"last_run": 1, "last_failure": 1},
+        )
+    except PyMongoError as exc:
+        raise _database_unavailable("Failed to load analysis status", exc) from exc
+
+    return AnalysisStatusPublic.from_document(
+        canonical_id,
+        document,
+        in_progress=active is not None,
+    )
+
+
+@router.get("/{contract_id}", response_model=AnalysisPublic)
+async def get_analysis(contract_id: str, owner_id: OwnerId = None):
+    """Return the saved analysis for a contract using its canonical ID."""
+
+    oid = _object_id(contract_id)
+    canonical_id = str(oid)
+
+    try:
+        if owner_id:
+            owned = await get_contracts_collection().find_one(
+                {"_id": oid, **owner_filter(owner_id)}, {"_id": 1}
+            )
+            if owned is None:
+                raise HTTPException(status_code=404, detail="Contract not found.")
+
         document = await get_analysis_collection().find_one(
             {"contract_id": canonical_id},
             {"_id": 0},

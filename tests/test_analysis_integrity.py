@@ -248,7 +248,10 @@ class AnalysisPartialUpdateTests(unittest.IsolatedAsyncioTestCase):
         saved = self.analysis.documents[0]
         self.assertEqual(saved["risks"], self.existing["risks"])
         self.assertNotIn("analysis_run_id", self.contracts.documents[0])
-        self.assertEqual(self.contracts.documents[0]["status"], "failed")
+        # The saved risks survive, so the contract keeps its "processed" status and
+        # the failed re-run is recorded for GET /analysis/{id}/status.
+        self.assertEqual(self.contracts.documents[0]["status"], "processed")
+        self.assertEqual(saved["last_failure"]["errors"], {"risks": "quota exhausted"})
 
 
 class AnalysisLockTests(unittest.IsolatedAsyncioTestCase):

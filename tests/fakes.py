@@ -372,8 +372,13 @@ def _check_unique(
         for other in documents:
             if other is exclude:
                 continue
-            if all(other.get(path, MISSING) == value for path, value in zip(paths, values)):
+            if all(other.get(path, MISSING) == value for path, value in zip(paths, values, strict=True)):
                 raise DuplicateKeyError("duplicate key")
+
+
+class FakeDeleteResult:
+    def __init__(self, deleted_count: int):
+        self.deleted_count = deleted_count
 
 
 class FakeInsertResult:
@@ -387,15 +392,27 @@ class FakeCursor:
         self._index = 0
 
     def sort(self, key, direction=-1):
-        if not isinstance(key, str):  # pragma: no cover - tests use one key
-            raise AssertionError("FakeCursor only supports a single sort key")
-        self._documents.sort(
-            key=lambda document: (
-                key in document,
-                _normalized(document.get(key)),
-            ),
-            reverse=direction == -1,
-        )
+        """Sort by one key, or by a list of ``(key, direction)`` pairs like PyMongo."""
+
+        pairs = [(key, direction)] if isinstance(key, str) else list(key)
+        # Python's sort is stable, so apply the least significant key first.
+        for field_name, field_direction in reversed(pairs):
+            self._documents.sort(
+                key=lambda document, name=field_name: (
+                    name in document,
+                    _normalized(document.get(name)),
+                ),
+                reverse=field_direction == -1,
+            )
+        return self
+
+    def skip(self, count: int):
+        self._documents = self._documents[count:]
+        return self
+
+    def limit(self, count: int):
+        if count:
+            self._documents = self._documents[:count]
         return self
 
     def __aiter__(self):
@@ -563,6 +580,15 @@ class FakeCollection:
             _check_unique(self.indexes, document, self.documents)
             self.documents.append(document)
             return deepcopy(document) if return_document else None
+
+    async def delete_one(self, query: dict):
+        async with self._lock:
+            now = self._now()
+            for index, document in enumerate(self.documents):
+                if _matches(document, query, now):
+                    del self.documents[index]
+                    return FakeDeleteResult(1)
+        return FakeDeleteResult(0)
 
     async def count_documents(self, query: dict) -> int:
         async with self._lock:

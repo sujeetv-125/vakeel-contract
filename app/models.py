@@ -1,4 +1,4 @@
-from datetime import datetime, timezone
+from datetime import datetime
 from typing import Any, Literal, Optional
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
@@ -15,61 +15,6 @@ from app.service.schemas import (
 
 
 ContractStatus = Literal["uploaded", "in_progress", "processed", "failed"]
-
-
-def _utc_now() -> datetime:
-    return datetime.now(timezone.utc)
-
-
-class Contract(BaseModel):
-    """Internal contract document representation."""
-
-    id: Optional[str] = Field(
-        default=None,
-        description="The unique identifier of the contract",
-    )
-
-    filename: str = Field(
-        ...,
-        description="The original uploaded filename",
-    )
-
-    original_filename: Optional[str] = Field(
-        default=None,
-        description="The original uploaded filename (legacy field)",
-    )
-
-    upload_date: Optional[datetime] = Field(
-        default=None,
-        description="Legacy upload date field; created_at is authoritative.",
-    )
-
-    created_at: datetime = Field(
-        default_factory=_utc_now,
-        description="UTC timestamp of when the contract was uploaded",
-    )
-
-    text_content: Optional[str] = Field(
-        default=None,
-        description="The extracted text content from the contract",
-    )
-
-    page_count: Optional[int] = Field(
-        default=None,
-        ge=0,
-        description="The number of pages in the contract",
-    )
-
-    word_count: Optional[int] = Field(
-        default=None,
-        ge=0,
-        description="The number of words in the contract",
-    )
-
-    status: ContractStatus = Field(
-        default="uploaded",
-        description="The processing status of the contract",
-    )
 
 
 class ContractPublic(BaseModel):
@@ -111,6 +56,9 @@ class ContractPublic(BaseModel):
 
 class ContractListResponse(BaseModel):
     contracts: list[ContractPublic]
+    total: int = Field(default=0, ge=0, description="Contracts matching the query")
+    limit: int = Field(default=0, ge=0, description="Page size that was applied")
+    offset: int = Field(default=0, ge=0, description="Number of contracts skipped")
 
 
 class ContractUploadResponse(BaseModel):
@@ -121,6 +69,10 @@ class ContractUploadResponse(BaseModel):
     sha256: str
     created_at: datetime
     status: ContractStatus
+    duplicate: bool = Field(
+        default=False,
+        description="True when an identical file was already uploaded; the existing contract is returned.",
+    )
 
 
 class AnalysisRunPublic(BaseModel):
@@ -137,6 +89,7 @@ class AnalysisRunPublic(BaseModel):
     duration_seconds: Optional[float] = Field(default=None, ge=0)
     errors: dict[str, str] = Field(default_factory=dict)
     usage: UsageStats = Field(default_factory=UsageStats)
+    prompt_version: Optional[str] = None
 
 
 class AnalysisPublic(BaseModel):
@@ -232,3 +185,88 @@ class AnalysisPublic(BaseModel):
             section_updated_at=section_updated_at,
             last_run=last_run,
         )
+
+
+JobState = Literal["idle", "in_progress", "succeeded", "failed"]
+
+
+class AnalysisFailurePublic(BaseModel):
+    """Why the most recent analysis run failed (safe, sanitized messages only)."""
+
+    message: str
+    errors: dict[str, str] = Field(default_factory=dict)
+    occurred_at: Optional[datetime] = None
+
+
+class AnalysisStatusPublic(BaseModel):
+    """Progress of the latest analysis run for a contract."""
+
+    contract_id: str
+    state: JobState
+    failure: Optional[AnalysisFailurePublic] = None
+    last_run: Optional[AnalysisRunPublic] = None
+
+    @classmethod
+    def from_document(
+        cls,
+        contract_id: str,
+        document: dict | None,
+        *,
+        in_progress: bool,
+    ) -> "AnalysisStatusPublic":
+        document = document or {}
+
+        last_run = None
+        raw_run = document.get("last_run")
+        if isinstance(raw_run, dict):
+            try:
+                last_run = AnalysisRunPublic.model_validate(raw_run)
+            except ValidationError:
+                last_run = None
+
+        failure = None
+        raw_failure = document.get("last_failure")
+        if isinstance(raw_failure, dict):
+            failure = AnalysisFailurePublic(
+                message=str(raw_failure.get("message") or "Analysis failed."),
+                errors=AnalysisPublic._errors(raw_failure.get("errors")),
+                occurred_at=raw_failure.get("occurred_at"),
+            )
+
+        if in_progress:
+            state: JobState = "in_progress"
+        elif failure is not None:
+            state = "failed"
+        elif last_run is not None:
+            state = "succeeded"
+        else:
+            state = "idle"
+
+        return cls(
+            contract_id=contract_id,
+            state=state,
+            failure=failure,
+            last_run=last_run,
+        )
+
+
+class AnalysisJobRequest(BaseModel):
+    """Body for starting a background analysis job."""
+
+    types: Optional[list[AnalysisType]] = Field(
+        default=None,
+        description="Which analyses to run. Default: all four.",
+    )
+    perspective: Optional[str] = Field(
+        default=None,
+        max_length=120,
+        description='Assess risk for this party, e.g. "the Client".',
+    )
+
+
+class AnalysisJobAccepted(BaseModel):
+    contract_id: str
+    state: Literal["in_progress"] = "in_progress"
+    requested_sections: list[AnalysisType]
+    status_url: str
+    result_url: str

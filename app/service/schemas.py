@@ -177,3 +177,7 @@ class ContractAnalysis(BaseModel):
     errors: dict[str, str] = Field(default_factory=dict)
     warnings: list[str] = Field(default_factory=list)
     usage: UsageStats = Field(default_factory=UsageStats)
+    prompt_version: Optional[str] = Field(
+        default=None,
+        description="Version of the prompts/schemas that produced this result.",
+    )

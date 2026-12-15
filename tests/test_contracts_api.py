@@ -134,8 +134,10 @@ class ContractUploadTests(unittest.IsolatedAsyncioTestCase):
                 "sha256",
                 "created_at",
                 "status",
+                "duplicate",
             },
         )
+        self.assertFalse(payload["duplicate"])
         self.assertNotIn("Extracted contract text", str(payload))
         self.assertEqual(result.sha256, hashlib.sha256(body).hexdigest())
 

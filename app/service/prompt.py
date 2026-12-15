@@ -1,9 +1,10 @@
 import re
 
-try:  # works both as a package module and as a flat script folder
-    from .schemas import AnalysisType
-except ImportError:  # pragma: no cover
-    from schemas import AnalysisType
+from app.service.schemas import AnalysisType
+
+# Bump when any prompt or schema changes, so stored results can be traced back to
+# the instructions that produced them.
+PROMPT_VERSION = "2026-12-14.1"
 
 # --------------------------------------------------------------------------- #
 # System instruction (sent once per request, applies to every analysis)

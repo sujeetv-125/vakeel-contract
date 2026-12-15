@@ -1,421 +1,212 @@
 # Vakeel Contract
 
-**AI-assisted contract review and analysis API built with FastAPI, MongoDB, and Google Gemini.**
+[![CI](https://github.com/sujeetv-125/vakeel-contract/actions/workflows/ci.yml/badge.svg)](https://github.com/sujeetv-125/vakeel-contract/actions/workflows/ci.yml)
+![Python](https://img.shields.io/badge/python-3.11%20|%203.12-blue)
+![License](https://img.shields.io/badge/license-MIT-green)
 
-Vakeel Contract is a backend project that accepts PDF and TXT contracts, extracts their text, stores contract records, and uses Google Gemini to generate structured contract insights. The analysis is divided into general review, clause extraction, risk assessment, and a plain-language summary.
+**AI-assisted contract review API built with FastAPI, MongoDB and Google Gemini.**
 
-> **Project status:** Work in progress. This repository is currently a backend prototype intended for learning and further development. It is not production-ready and must not be used as a substitute for review by a qualified legal professional.
+Upload a PDF or TXT contract, and the API extracts its text, stores it, and runs four structured Gemini analyses: general review, clause extraction, risk assessment and a plain-language summary. Analyses run as background jobs; you poll for progress and fetch the validated JSON result.
 
----
+> **Status:** a backend portfolio project. It is hardened for a single-node deployment but is not a substitute for review by a qualified legal professional, and it should not be used with confidential real-world contracts without the privacy review described in [Security and privacy](#security-and-privacy).
 
-## Contents
+## Highlights
 
-- [Features](#features)
-- [How It Works](#how-it-works)
-- [Tech Stack](#tech-stack)
-- [Project Structure](#project-structure)
-- [Getting Started](#getting-started)
-- [Environment Variables](#environment-variables)
-- [Running the API](#running-the-api)
-- [API Reference](#api-reference)
-- [Gemini Analysis](#gemini-analysis)
-- [Current Limitations](#current-limitations)
-- [Security and Privacy Notice](#security-and-privacy-notice)
-- [Roadmap](#roadmap)
-- [Contributing](#contributing)
-- [License](#license)
-
-## Features
-
-### Contract management
-
-- Upload PDF and TXT files.
-- Enforce a 10 MB upload-size limit.
-- Generate a unique stored filename for each uploaded document.
-- Extract text from supported documents.
-- Store contract metadata and extracted text in MongoDB.
-- List uploaded contracts and retrieve a contract by its MongoDB ObjectId.
-
-### AI-powered contract analysis
-
-The API supports four analysis types:
-
-| Analysis | What it returns |
+| Area | What is implemented |
 | --- | --- |
-| **General review** | Contract type, parties, effective date, key terms, important clauses, potential concerns, and a plain-language overview. |
-| **Clause extraction** | Extracted payment, termination, confidentiality, liability and indemnification, force majeure, and governing-law or jurisdiction clauses. It also identifies clause types that appear to be missing. |
-| **Risk assessment** | Potential legal, financial, operational, compliance, and other risks, with severity, explanation, and suggested mitigation. |
-| **Contract summary** | A concise overview of the agreement, key terms, party obligations, duration, termination, payment, confidentiality, governing law, and execution details. |
+| **Concurrency control** | MongoDB-backed leases with fencing tokens and server-side time (`$$NOW`), so a stalled or duplicate run can never overwrite a newer run's results. See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md). |
+| **Async jobs** | `POST /analysis/{id}/jobs` returns `202` immediately; progress via `GET /analysis/{id}/status`. Failures are recorded atomically with the lease release; running jobs are drained or cancelled on shutdown. |
+| **Security** | API-key auth (constant-time compare), per-key data isolation, per-key rate limits, request-size guard (including chunked bodies), content sniffing, page caps, sanitized error messages. The app refuses to start unauthenticated unless that is explicit. |
+| **AI reliability** | Pydantic-validated structured output, partial results, retry with backoff, quota-aware fallback model, client-side RPM/TPM pacing, prompt-injection-aware prompts, clause-quote verification, `prompt_version` recorded on every run. |
+| **Quality gates** | 230+ tests (about 90% coverage), ruff, mypy, dependency audit, real-MongoDB integration tests and a Docker smoke test in CI. |
+| **Operations** | `/health` and `/ready` probes, JSON logs, request IDs, non-root multi-stage Dockerfile, pinned dependencies. |
 
-Additional analysis capabilities:
+## Quick start
 
-- Structured JSON responses validated with Pydantic schemas.
-- Run all four analysis types or request a selected subset.
-- Assess risks from an optional party perspective, such as the Client or Vendor.
-- Return successful analysis sections when another section fails.
-- Retry selected transient API failures with backoff.
-- Configure request pacing, concurrency, output limits, and an optional fallback model.
-- Track model usage and report warnings when extracted clause quotations cannot be found in the source text.
-
-## How It Works
-
-```mermaid
-flowchart TD
-    A[PDF or TXT upload] --> B[File validation and storage]
-    B --> C[Text extraction]
-    C --> D[Save contract record in MongoDB]
-    D --> E[Request contract analysis]
-    E --> F[Google Gemini]
-    F --> G[General review]
-    F --> H[Clause extraction]
-    F --> I[Risk assessment]
-    F --> J[Contract summary]
-    G --> K[Pydantic validation and result assembly]
-    H --> K
-    I --> K
-    J --> K
-    K --> L[Save analysis in MongoDB]
-    L --> M[Retrieve analysis through API]
-```
-
-By default, an analysis request runs all four analysis types. Each type is a separate Gemini request. The service can also run only the selected types to reduce API usage.
-
-## Tech Stack
-
-| Component | Technology |
-| --- | --- |
-| API framework | FastAPI |
-| Language | Python |
-| Database | MongoDB |
-| MongoDB driver | PyMongo |
-| AI model integration | Google Gen AI Python SDK |
-| Default Gemini model | `gemini-3.8-flash` |
-| Data validation | Pydantic |
-| PDF text extraction | pypdf |
-| Environment configuration | python-dotenv |
-| Local database environment | Docker Compose |
-| ASGI server | Uvicorn |
-
-## Project Structure
-
-```text
-vakeel-contract/
-├── app/
-│   ├── routes/
-│   │   ├── __init__.py
-│   │   ├── analysis.py
-│   │   └── contracts.py
-│   │
-│   ├── service/
-│   │   ├── __init__.py
-│   │   ├── document_parser.py
-│   │   ├── gemini_analyze.py
-│   │   ├── prompt.py
-│   │   └── schemas.py
-│   │
-│   ├── __init__.py
-│   ├── config.py
-│   ├── database.py
-│   ├── main.py
-│   ├── models.py
-│   └── .env.example
-│
-├── uploads/
-├── data/
-├── docker-compose.yml
-├── requirements.txt
-├── .gitignore
-└── README.md
-```
-
-## Getting Started
-
-### Prerequisites
-
-Install the following before running the project:
-
-- Python 3.10 or newer (Python 3.11+ is recommended).
-- Git.
-- Docker Engine with the Docker Compose plugin, or a MongoDB instance you can connect to.
-- A Google Gemini API key from [Google AI Studio](https://aistudio.google.com/apikey).
-
-### 1. Clone the repository
+Requires Python 3.11+, Docker (for MongoDB) and a [Gemini API key](https://aistudio.google.com/apikey).
 
 ```bash
 git clone https://github.com/sujeetv-125/vakeel-contract.git
 cd vakeel-contract
-```
 
-### 2. Create and activate a virtual environment
+python3 -m venv .venv && source .venv/bin/activate      # Windows: py -m venv .venv; .venv\Scripts\Activate.ps1
+pip install -r requirements-dev.txt
 
-**Linux / macOS**
+cp .env.example .env        # then set GEMINI_API_KEY and API_KEYS in .env
+python -c "import secrets; print(secrets.token_urlsafe(32))"   # paste the output as API_KEYS
 
-```bash
-python3 -m venv .venv
-source .venv/bin/activate
-```
-
-**Windows PowerShell**
-
-```powershell
-py -m venv .venv
-.venv\Scripts\Activate.ps1
-```
-
-### 3. Install dependencies
-
-```bash
-python -m pip install --upgrade pip
-pip install -r requirements.txt
-```
-
-### 4. Configure environment variables
-
-Copy the example file to the repository root:
-
-```bash
-cp app/.env.example .env
-```
-
-Open `.env` and set your Gemini API key. The example MongoDB URI matches the credentials in the included local Docker Compose configuration.
-
-```dotenv
-MONGODB_URI=mongodb://root:example@localhost:27017/?authSource=admin
-GEMINI_API_KEY=your_gemini_api_key
-```
-
-Do not commit your real `.env` file or API keys.
-
-### 5. Start MongoDB
-
-For local development, the repository includes a MongoDB service in `docker-compose.yml`:
-
-```bash
 docker compose up -d mongodb
-```
-
-Check that the container is running:
-
-```bash
-docker compose ps
-```
-
-The current application connects to the MongoDB database named `mydb`.
-
-> **Local development only:** The Compose file currently uses the example `root` / `example` credentials, the `mongo:latest` image, and publishes MongoDB's port. Replace these settings and restrict network access before using any non-local environment.
-
-### 6. Start the FastAPI server
-
-Run this command from the repository root:
-
-```bash
 uvicorn app.main:app --reload
 ```
 
-The API should now be available at:
+Open <http://127.0.0.1:8000/docs>, click **Authorize**, and paste your API key.
 
-- API root: http://127.0.0.1:8000/
-- Swagger UI: http://127.0.0.1:8000/docs
-- ReDoc: http://127.0.0.1:8000/redoc
-
-Stop the server with `Ctrl+C`. Stop the local MongoDB container with:
+Prefer containers for everything?
 
 ```bash
-docker compose down
+docker compose --profile app up --build      # MongoDB + API on http://127.0.0.1:8000
 ```
 
-The database files are stored under `./data/db` by the current Compose configuration and remain there when the container is stopped. Do not remove that directory unless you intend to delete the local database data.
+> The API refuses to start if `API_KEYS` is empty. For throwaway experiments only, set `AUTH_ENABLED=false`.
 
-## Environment Variables
+## Typical workflow
 
-The following variables are read by the application or Gemini analysis service. Only `MONGODB_URI` and a Gemini API key are required for the normal application workflow.
+```bash
+export API_KEY="<your key>"
+BASE=http://127.0.0.1:8000
 
-| Variable | Default | Description |
+# 1. Upload (identical re-uploads return the existing contract with "duplicate": true)
+curl -s -H "X-API-Key: $API_KEY" -F "file=@./sample-contract.pdf" $BASE/contracts/upload
+#   -> {"contract_id": "6650...", "sha256": "...", "duplicate": false, ...}
+
+# 2. Start an analysis job (returns 202 immediately)
+curl -s -X POST -H "X-API-Key: $API_KEY" -H "Content-Type: application/json" \
+  -d '{"types": ["risks", "summary"], "perspective": "the Client"}' \
+  $BASE/analysis/6650.../jobs
+
+# 3. Poll until state is "succeeded" or "failed"
+curl -s -H "X-API-Key: $API_KEY" $BASE/analysis/6650.../status
+#   -> {"state": "in_progress"} ... {"state": "succeeded", "last_run": {...}}
+
+# 4. Read the result
+curl -s -H "X-API-Key: $API_KEY" $BASE/analysis/6650...
+```
+
+## API reference
+
+All routes except `/`, `/health`, `/ready` and the docs require the `X-API-Key` header. Interactive docs: `/docs`.
+
+### Operations
+
+| Method | Path | Description |
 | --- | --- | --- |
-| `MONGODB_URI` | — | MongoDB connection URI. Required. |
-| `GEMINI_API_KEY` | — | Google Gemini API key. Required for AI analysis. `GOOGLE_API_KEY` is also accepted as a fallback name by the Gemini service. |
-| `GEMINI_MODEL` | `gemini-3.8-flash` | Primary Gemini model. |
-| `GEMINI_TIMEOUT_SECONDS` | `180` | Timeout for an individual model request. |
-| `GEMINI_MAX_RETRIES` | `2` | Maximum retries after the initial attempt. |
-| `GEMINI_RPM` | `5` | Client-side requests-per-minute pacing limit. Set to `0` to disable. |
-| `GEMINI_TPM` | `250000` | Estimated input-tokens-per-minute pacing limit. Set to `0` to disable. |
-| `GEMINI_FALLBACK_MODEL` | unset | Optional model to try when the primary model encounters supported quota or availability errors. |
-| `GEMINI_THINKING_LEVEL` | unset | Optional thinking level supported by the selected model, such as `low`, `medium`, or `high`. |
-| `GEMINI_MAX_OUTPUT_TOKENS` | `16384` | Maximum output-token budget per analysis request. |
-| `GEMINI_MAX_INPUT_CHARS` | `2000000` | Maximum accepted contract-text length. |
-| `GEMINI_MAX_CONCURRENCY` | `4` | Maximum number of concurrent analysis requests within one analysis run. |
-| `GEMINI_STORE` | unset | Optional per-request storage setting passed to the Gemini SDK (`true` or `false`). |
-
-The request-pacing defaults are local safeguards, not a guarantee that they match your Google AI Studio quota. Check the limits on your own Gemini API project and configure `GEMINI_RPM` and `GEMINI_TPM` accordingly.
-
-## API Reference
-
-The interactive API documentation is available at `/docs` when the server is running.
-
-### Application
-
-| Method | Endpoint | Description |
-| --- | --- | --- |
-| `GET` | `/` | Returns basic API information. |
+| `GET` | `/` | Name and version. |
+| `GET` | `/health` | Liveness: the process is up. |
+| `GET` | `/ready` | Readiness: MongoDB answers a ping (`503` otherwise). |
 
 ### Contracts
 
-| Method | Endpoint | Description |
+| Method | Path | Description |
 | --- | --- | --- |
-| `POST` | `/contracts/upload` | Upload a PDF or TXT contract, extract its text, and save its record. Send the file as multipart form data using the `file` field. |
-| `GET` | `/contracts/` | List stored contracts. |
-| `GET` | `/contracts/{contract_id}` | Retrieve a contract by its MongoDB ObjectId. |
+| `POST` | `/contracts/upload` | Multipart upload (`file` field; PDF or TXT, max 10 MB). Returns `contract_id`. |
+| `GET` | `/contracts/?limit=20&offset=0` | Page of your contracts, newest first, with `total`. `limit` 1-100. |
+| `GET` | `/contracts/{id}` | One contract (public fields only). |
+| `DELETE` | `/contracts/{id}` | Delete the contract, its analysis and any retained file. `409` while an analysis is running. |
+
+Upload errors: `400` bad name, extension or empty file; `413` too large; `415` content does not match the extension; `422` unreadable, encrypted, too many pages or too much text.
 
 ### Analysis
 
-| Method | Endpoint | Description |
+| Method | Path | Description |
 | --- | --- | --- |
-| `POST` | `/analysis/analyze/{contract_id}` | Run the selected analysis types and save the result. By default, all four analysis types are requested. |
-| `GET` | `/analysis/{contract_id}` | Retrieve the saved analysis for a contract. |
+| `POST` | `/analysis/{id}/jobs` | **Preferred.** Start a background analysis. Optional JSON body `{"types": [...], "perspective": "..."}`. `202` with `status_url`; `409` if one is already running; `503` (with `Retry-After`) if the server is at capacity. |
+| `GET` | `/analysis/{id}/status` | `state`: `idle`, `in_progress`, `succeeded` or `failed`, plus `last_run` and, after a failure, a sanitized `failure`. |
+| `GET` | `/analysis/{id}` | The saved analysis. |
+| `POST` | `/analysis/analyze/{id}` | Blocking variant: waits for the result, which can take minutes. Accepts `?types=risks&types=summary&perspective=...`. |
 
-Supported analysis types:
+Analysis types: `general`, `clauses`, `risks`, `summary`. Each type is one Gemini request, so requesting fewer stretches a free-tier quota.
 
-- `general`
-- `clauses`
-- `risks`
-- `summary`
+A result's `status` is `complete` or `partial` (some sections failed; see `errors`). Re-running a subset merges only those sections, and a failed re-run never discards earlier results or marks the contract `failed`.
 
-The `types` query parameter can be repeated to request multiple analysis types. The optional `perspective` parameter identifies the party whose interests should be considered during risk assessment.
+Rate limits return `429` with `Retry-After`.
 
-### Example requests
+## Configuration
 
-**Upload a contract**
+Set values in `.env` or the environment. See [.env.example](.env.example).
 
-```bash
-curl -X POST "http://127.0.0.1:8000/contracts/upload" \
-  -F "file=@./sample-contract.pdf"
+| Variable | Default | Description |
+| --- | --- | --- |
+| `MONGODB_URI` | required | MongoDB connection string. |
+| `MONGODB_DB` | `mydb` | Database name. |
+| `GEMINI_API_KEY` | required for analysis | Gemini key (`GOOGLE_API_KEY` is also accepted). |
+| `API_KEYS` | required unless auth is off | Comma-separated client keys, at least 16 characters each. |
+| `AUTH_ENABLED` | `true` | `false` disables authentication (local experiments only). |
+| `RATE_LIMIT_PER_MINUTE` | `120` | Requests per minute per key (per IP when auth is off). `0` disables. |
+| `ANALYSIS_RATE_LIMIT_PER_HOUR` | `30` | Analysis runs per hour per key. `0` disables. |
+| `MAX_CONCURRENT_JOBS` | `8` | Background analyses per process. |
+| `STORE_ORIGINAL_FILES` | `false` | Keep uploaded files on disk after text extraction. |
+| `MAX_PDF_PAGES` | `500` | Reject longer PDFs before extracting text. |
+| `LOG_FORMAT` | `text` | `json` for structured logs. |
+| `GEMINI_MODEL` | `gemini-3.8-flash` | Primary model. |
+| `GEMINI_FALLBACK_MODEL` | unset | Used on quota exhaustion or overload. |
+| `GEMINI_RPM` / `GEMINI_TPM` | `5` / `250000` | Client-side pacing. Match your project's real quota; `0` disables. |
+| `GEMINI_TIMEOUT_SECONDS`, `GEMINI_MAX_RETRIES`, `GEMINI_MAX_OUTPUT_TOKENS`, `GEMINI_MAX_INPUT_CHARS`, `GEMINI_MAX_CONCURRENCY`, `GEMINI_STORE`, `GEMINI_THINKING_LEVEL` | see `.env.example` | Request tuning. |
+
+## Architecture
+
+```mermaid
+flowchart LR
+    C[Client] -->|X-API-Key| API[FastAPI]
+    API -->|upload| P[Validate, sniff, extract text]
+    P --> M[(MongoDB)]
+    API -->|POST /jobs - 202| L{Claim fenced lease}
+    L -->|ok| J[Background job]
+    J --> G[Gemini: general, clauses, risks, summary]
+    G --> V[Validate schema and quotes]
+    V -->|fenced write| M
+    J -->|release lease and record failure| M
+    C -->|GET /status, GET result| API
+    API --> M
 ```
 
-The response includes the generated `contract_id`. Use that ID in subsequent requests.
+Routes live in `app/routes`, the Gemini integration in `app/service`, persistence helpers in `app/database.py`. The lease and fencing design, data model, security model, scaling limits and the analysis-ID migration procedure are documented in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 
-**Run all four analyses**
-
-```bash
-curl -X POST "http://127.0.0.1:8000/analysis/analyze/YOUR_CONTRACT_ID"
-```
-
-**Run only risk assessment and summary**
+## Development
 
 ```bash
-curl -X POST \
-  "http://127.0.0.1:8000/analysis/analyze/YOUR_CONTRACT_ID?types=risks&types=summary&perspective=the%20Client"
+make install     # pip install -r requirements-dev.txt
+make check       # ruff + mypy + tests with the 85% coverage gate (what CI runs)
+make test        # tests only
+make integration # real-MongoDB tests in a throwaway Docker container
+make audit       # pip-audit on pinned dependencies
 ```
 
-**Retrieve the saved analysis**
+Tests use fake collections for speed; `tests/test_mongodb_integration.py` verifies the lease logic against a real MongoDB and runs in CI against a service container (set `VAKEEL_TEST_MONGODB_URI` to run it yourself).
 
-```bash
-curl "http://127.0.0.1:8000/analysis/YOUR_CONTRACT_ID"
+```text
+app/
+  main.py  config.py  database.py  models.py  security.py  ratelimit.py  middleware.py  logging_config.py
+  routes/    contracts.py  analysis.py
+  service/   document_parser.py  gemini_analyze.py  prompt.py  schemas.py
+scripts/     analyze_contract.py        # CLI: python -m scripts.analyze_contract contract.txt
+tests/       unit, API (ASGI) and real-MongoDB integration tests
+docs/        ARCHITECTURE.md
 ```
 
-Replace `YOUR_CONTRACT_ID` with the `contract_id` returned by the upload endpoint.
+## Operational notes and known limits
 
-## Gemini Analysis
+- **Run one worker per container.** Rate limits and the background-job cap live in process memory. Correctness of analysis results does not depend on this (fencing is enforced by MongoDB), but limits become per-process if you scale out. Move them to Redis (or a gateway) before running several replicas.
+- **Jobs are in-process.** If the server stops mid-run, the lease expires within two minutes and the contract can be analyzed again; on a clean shutdown running jobs are cancelled, their leases released and the failure recorded. A durable queue (ARQ, Celery) is the next step if jobs must survive restarts.
+- Behind a proxy, run uvicorn with `--proxy-headers` (the Docker image does) so rate limiting sees client IPs.
+- Contracts created before authentication was enabled have no owner and are invisible to API keys. Backfill `owner_id` or re-upload.
+- Not implemented: OCR for scanned PDFs, DOCX, page-level source references, analysis history, a frontend. AI output can be incomplete or wrong; quote matching is a limited warning check, not proof of grounding.
 
-The Gemini service uses dedicated Pydantic schemas to validate each analysis response before assembling the final result.
+## Security and privacy
 
-An analysis result can have one of two statuses:
-
-- **`complete`** — all requested analysis sections succeeded.
-- **`partial`** — at least one requested section succeeded, but one or more sections failed. Failure details are included in the result's `errors` field.
-
-The result also includes the model used, analysis timestamp, duration, usage statistics, and any verification warnings. The current persistence behavior keeps one saved analysis document per contract; each successful run merges only the analysis sections it requested, so earlier results for other analysis types are preserved.
-
-The public analysis response also exposes `last_run` (requested sections, latest-run status, model, timestamp, duration, per-run errors and usage) and `section_updated_at`. Top-level `errors` contains the outstanding error per section; a successful partial run clears only its own section's error. Internal run IDs, fencing tokens, lease timestamps and MongoDB `_id` are never returned.
-
-### Analysis locking and fencing
-
-Lease ownership and the saved analysis sections are stored in the same MongoDB document. Claiming a lease increments an `analysis_fence`; every result write is a single conditional `find_one_and_update` that requires the canonical contract ID, current run ID, current fence and an unexpired lease. A run that loses ownership therefore cannot write results or release a newer run's lock. Heartbeats extend only the current owner's lease.
-
-Lease comparisons use the application's UTC clock. Deployments should keep hosts synchronized with NTP; all ownership checks are atomic even if the clock drifts, but a large skew can shorten or lengthen a lease.
-
-### Analysis data migration
-
-Analysis keys are canonical lowercase ObjectId strings. Existing mixed-case analysis documents are detected but never changed automatically at startup. Two utility functions in `app.database` support a controlled migration:
-
-- `preflight_analysis_contract_ids(collection)` reports canonical, non-canonical, colliding, missing and invalid IDs without writing.
-- `normalize_analysis_contract_ids(collection, apply=True)` updates only non-colliding mixed-case IDs and reports failures/collisions.
-
-If duplicate analysis documents exist for the same `contract_id`, startup fails with `AnalysisIndexError` until they are backed up and resolved manually. Documents are never merged or deleted automatically. If mixed-case variants collide, resolve them manually before normalizing; do not delete one blindly.
-
-Manual migration procedure:
-
-1. Back up the `analysis` collection.
-2. Run `preflight_analysis_contract_ids()` and inspect `non_canonical`, `collisions` and `missing_or_invalid`.
-3. For each collision, compare the documents manually and decide which result to retain; this project does not merge or delete them for you.
-4. After collisions are resolved, run `normalize_analysis_contract_ids(..., apply=True)` and review `normalized`/`failed`.
-5. Restart the application. Startup must report `unique_analysis_index=True`.
-
-### Public contract response compatibility
-
-Contract responses now include both `id` and `_id` (the previous public identifier alias). The following previous fields are intentionally removed because they expose internals: `file_path`, `stored_filename`, `text_content` and `extracted_text`. Analysis lock fields are also excluded.
-
-## Current Limitations
-
-This repository is an early backend implementation. The following capabilities are not implemented yet:
-
-- User registration, login, authentication, or role-based access control.
-- Per-user ownership and authorization for contracts and analysis results.
-- OCR for scanned or image-only PDF files. The current parser extracts embedded PDF text and cannot reliably process scanned pages.
-- A frontend or user dashboard.
-- Contract deletion, user-managed file downloads, and a complete document lifecycle.
-- Pagination and advanced filtering for the contract list.
-- Contract comparison and analysis version history.
-- Comprehensive end-to-end test coverage; the repository includes unit regression tests for the upload, persistence, locking, index and configuration behavior.
-- Production deployment configuration, monitoring, and backup procedures.
-- Comprehensive verification of every AI-generated risk, explanation, and summary claim. Current quotation matching is a limited warning check, not proof that every finding is grounded.
-
-The contract API returns an explicit public field allowlist. Internal storage paths, extracted contract text and analysis lease fields are not included in contract responses.
-
-## Security and Privacy Notice
-
-**Do not expose this prototype to the public internet or use it to process confidential, sensitive, or real client contracts in its current state.**
-
-Important considerations:
-
-- The current API has no authentication or authorization. Anyone who can reach it may be able to upload, list, retrieve, or analyze contracts.
-- Contract upload, list and retrieval responses use an explicit public field allowlist; extracted contract text and server-side file paths are not returned.
-- Uploaded files are stored on the local filesystem, while extracted text and contract metadata are stored in MongoDB.
-- Contract text is sent to the configured Gemini API for analysis. Review Google's current Gemini API data-use terms and your organization's privacy obligations before sending any sensitive document.
-- The included Docker Compose credentials are examples for local development only. Do not reuse them in a deployed environment.
-- Keep `.env`, API keys, uploaded documents, and database files out of version control.
-
-AI-generated analysis can be incomplete or incorrect. It is intended to assist a human reviewer, not to provide legal advice or replace review by a qualified legal professional.
+- Authentication is an API key per client; contracts are scoped to the key that uploaded them. Keys are never stored, only a one-way owner ID.
+- Contract text is sent to the Gemini API. Review Google's current data-use terms and your obligations before processing sensitive documents. Extracted text is stored in plaintext in MongoDB; use disk encryption or MongoDB encryption in any real deployment.
+- Original uploads are deleted right after text extraction unless `STORE_ORIGINAL_FILES=true`.
+- Error responses never include provider error bodies or stack traces.
+- The Compose credentials are for local development only.
 
 ## Roadmap
 
-The following improvements are planned and are not represented as completed features:
-
-- [ ] Clean up database access, response models, and contract data models.
-- [ ] Add authentication, user ownership, and authorization checks.
-- [ ] Strengthen document validation and improve upload lifecycle handling.
-- [ ] Add OCR support for scanned documents.
-- [ ] Improve evidence verification and page-level source references.
-- [ ] Add automated unit and integration tests.
-- [ ] Add CI checks for linting, formatting, and tests.
-- [ ] Build a frontend for contract management and analysis review.
-- [ ] Add contract comparison, downloadable reports, and analysis history.
+- [x] Authentication, per-key ownership and rate limiting
+- [x] Upload hardening, de-duplication, pagination, deletion
+- [x] Background analysis jobs with status endpoint
+- [x] CI, Docker image, health probes, structured logs
+- [ ] Redis-backed rate limiter and durable job queue
+- [ ] Evidence quotes and page references for every finding
+- [ ] Evaluation harness against a public clause dataset (e.g. CUAD)
+- [ ] DOCX support and OCR
+- [ ] Analysis history and contract comparison
 
 ## Contributing
 
-Contributions, bug reports, and suggestions are welcome.
-
-1. Fork the repository.
-2. Create a feature branch: `git checkout -b feature/your-change`.
-3. Make focused changes and add tests where applicable.
-4. Run the application and verify the affected API endpoints.
-5. Open a pull request describing the change and its validation.
-
-For significant changes, open an issue first to discuss the proposed approach.
+1. Fork and branch: `git checkout -b feature/your-change`.
+2. `make check` must pass.
+3. Open a pull request describing the change and how you verified it.
 
 ## License
 
-No license file is currently included in this repository. Until a license is added, the project does not grant permissions for reuse, modification, or redistribution under an open-source license.
-
----
-
-**Built as a learning and development project for AI-assisted legal document analysis.**
+[MIT](LICENSE)
