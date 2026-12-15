@@ -1,5 +1,6 @@
 """Shared pytest fixtures: hermetic settings, fake MongoDB collections, ASGI client."""
 
+from datetime import datetime, timezone
 from types import SimpleNamespace
 
 import httpx
@@ -11,12 +12,12 @@ import app.ratelimit as ratelimit_module
 import app.security as security_module
 from app import database
 from app.config import Settings
-from app.database import ANALYSIS_INDEX_NAME
+from app.database import ANALYSIS_INDEX_NAME, CONTRACTS_OWNER_SHA256_INDEX
 from app.main import app as fastapi_app
 from app.ratelimit import reset_rate_limits
 from app.routes import analysis as analysis_routes
-from app.routes import contracts as contracts_routes
-from app.service import gemini_analyze
+from app.service import analysis_service, contracts_service
+from app.service.engines.registry import EngineRegistry
 from tests.fakes import FakeCollection
 
 
@@ -25,34 +26,50 @@ API_KEY_B = "test-key-b-0123456789abcdef"
 
 
 def build_settings(**overrides) -> Settings:
-    values = {"MONGODB_URI": "mongodb://localhost:27017", "AUTH_ENABLED": False}
+    values = {
+        "MONGODB_URI": "mongodb://localhost:27017",
+        "AUTH_ENABLED": False,
+        "GEMINI_API_KEY": "test-gemini-key-0123456789",
+    }
     values.update(overrides)
     return Settings(_env_file=None, **values)
 
 
 @pytest.fixture
 def configure(monkeypatch):
-    """Install a hermetic Settings object everywhere the app reads settings."""
+    """Install a hermetic Settings object and EngineRegistry across the app."""
 
     def _configure(**overrides) -> Settings:
         settings = build_settings(**overrides)
         for module in (
             security_module,
             ratelimit_module,
-            contracts_routes,
+            contracts_service,
+            analysis_service,
             analysis_routes,
         ):
             monkeypatch.setattr(module, "get_settings", lambda: settings)
+        fastapi_app.state.engine_registry = EngineRegistry.from_settings(settings)
         reset_rate_limits()
+        analysis_service._reserved_jobs = 0
         return settings
 
-    _configure()  # sensible defaults: auth off, default limits
+    _configure()
     return _configure
 
 
 @pytest.fixture
 def db(monkeypatch):
-    contracts = FakeCollection()
+    contracts = FakeCollection(
+        index_information={
+            "_id_": {"key": [("_id", 1)]},
+            CONTRACTS_OWNER_SHA256_INDEX: {
+                "key": [("owner_id", 1), ("sha256", 1)],
+                "unique": True,
+                "partialFilterExpression": {"sha256": {"$type": "string"}},
+            },
+        }
+    )
     analysis = FakeCollection(
         index_information={
             "_id_": {"key": [("_id", 1)]},
@@ -66,7 +83,7 @@ def db(monkeypatch):
 
 @pytest.fixture
 def upload_dir(monkeypatch, tmp_path):
-    monkeypatch.setattr(contracts_routes, "UPLOAD_DIR", tmp_path)
+    monkeypatch.setattr(contracts_service, "UPLOAD_DIR", tmp_path)
     return tmp_path
 
 
@@ -75,18 +92,17 @@ async def client(configure, db, upload_dir):
     transport = httpx.ASGITransport(app=fastapi_app)
     async with httpx.AsyncClient(transport=transport, base_url="http://test") as http_client:
         yield http_client
-    # Never leak background analysis tasks into the next test.
-    await analysis_routes.shutdown_background_jobs(grace_period=0)
+    await analysis_service.shutdown_background_jobs(grace_period=0)
+    analysis_service._reserved_jobs = 0
 
 
-@pytest.fixture(autouse=True)
-def _fresh_gemini_state():
-    gemini_analyze.reset_client()
-    yield
-    gemini_analyze.reset_client()
-
-
-def add_contract(db, *, owner_id=None, text="A sufficiently long contract body. " * 5, **extra) -> str:
+def add_contract(
+    db,
+    *,
+    owner_id=None,
+    text="A sufficiently long contract body. " * 5,
+    **extra,
+) -> str:
     """Insert a contract document straight into the fake collection."""
 
     document = {
@@ -100,8 +116,6 @@ def add_contract(db, *, owner_id=None, text="A sufficiently long contract body. 
         **extra,
     }
     if document["created_at"] is None:
-        from datetime import datetime, timezone
-
         document["created_at"] = datetime.now(timezone.utc)
     if owner_id:
         document["owner_id"] = owner_id

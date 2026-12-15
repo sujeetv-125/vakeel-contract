@@ -9,8 +9,15 @@ from fastapi import HTTPException
 
 from app import database
 from app.database import ANALYSIS_INDEX_NAME
+from app.repository import analysis as analysis_repo
+from app.repository.analysis import AnalysisLease
 from app.routes import analysis as analysis_routes
-from app.routes.analysis import AnalysisLease
+from app.service import analysis_service
+from app.service.errors import (
+    AnalysisConflictError,
+    AnalysisLeaseLost,
+    ContractAnalysisError,
+)
 from app.service.schemas import (
     AnalysisStatus,
     AnalysisType,
@@ -22,7 +29,7 @@ from app.service.schemas import (
     Severity,
     UsageStats,
 )
-from tests.fakes import FakeCollection
+from tests.fakes import FakeCollection, fake_registry
 
 
 CONTRACT_TEXT = "This is a sufficiently long contract body for the tests. " * 3
@@ -40,6 +47,8 @@ def make_analysis(
 ) -> ContractAnalysis:
     return ContractAnalysis(
         contract_id=contract_id,
+        engine="gemini",
+        engine_version="2026-12-14.1",
         model="test-model",
         status=status,
         analyzed_at=datetime.now(timezone.utc),
@@ -51,6 +60,7 @@ def make_analysis(
         errors=errors or {},
         warnings=[],
         usage=UsageStats(total_tokens=10),
+        prompt_version="2026-12-14.1",
     )
 
 
@@ -66,26 +76,13 @@ def contract_document(
     oid: ObjectId,
     *,
     status: str = "uploaded",
-    lease_expires_at: datetime | None = None,
-    run_id: str | None = None,
-    started_at: datetime | None = None,
-    fence: int | None = None,
 ) -> dict:
-    document = {
+    return {
         "_id": oid,
         "filename": "contract.txt",
         "text_content": CONTRACT_TEXT,
         "status": status,
     }
-    if lease_expires_at is not None:
-        document["analysis_lease_expires_at"] = lease_expires_at
-    if run_id is not None:
-        document["analysis_run_id"] = run_id
-    if started_at is not None:
-        document["analysis_started_at"] = started_at
-    if fence is not None:
-        document["analysis_fence"] = fence
-    return document
 
 
 def analysis_collection(documents: list[dict] | None = None) -> FakeCollection:
@@ -149,7 +146,7 @@ class AnalysisPartialUpdateTests(unittest.IsolatedAsyncioTestCase):
             patch.object(database, "contracts_collection", self.contracts),
             patch.object(database, "analysis_collection", self.analysis),
             patch.object(
-                analysis_routes,
+                analysis_service,
                 "analyze_contract",
                 new=AsyncMock(return_value=result),
             ),
@@ -158,6 +155,9 @@ class AnalysisPartialUpdateTests(unittest.IsolatedAsyncioTestCase):
                 self.contract_id,
                 types=types,
                 perspective=None,
+                engine=None,
+                x_llm_api_key=None,
+                registry=fake_registry(),
             )
 
     async def test_risks_only_update_preserves_previous_sections(self):
@@ -197,9 +197,7 @@ class AnalysisPartialUpdateTests(unittest.IsolatedAsyncioTestCase):
     async def test_all_four_sections_are_saved(self):
         result = make_analysis(
             self.contract_id,
-            general=GeneralAnalysis(
-                plain_language_summary="general",
-            ),
+            general=GeneralAnalysis(plain_language_summary="general"),
             clauses=ClauseExtraction(),
             risks=risk_result(self.contract_id),
             summary=ContractSummary(overview="summary"),
@@ -222,13 +220,11 @@ class AnalysisPartialUpdateTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(saved["summary"]["overview"], "summary")
 
     async def test_failed_requested_section_does_not_delete_saved_one(self):
-        from app.service.gemini_analyze import ContractAnalysisError
-
         with (
             patch.object(database, "contracts_collection", self.contracts),
             patch.object(database, "analysis_collection", self.analysis),
             patch.object(
-                analysis_routes,
+                analysis_service,
                 "analyze_contract",
                 new=AsyncMock(
                     side_effect=ContractAnalysisError(
@@ -242,14 +238,15 @@ class AnalysisPartialUpdateTests(unittest.IsolatedAsyncioTestCase):
                     self.contract_id,
                     types=[AnalysisType.RISKS],
                     perspective=None,
+                    engine=None,
+                    x_llm_api_key=None,
+                    registry=fake_registry(),
                 )
 
         self.assertEqual(raised.exception.status_code, 502)
         saved = self.analysis.documents[0]
         self.assertEqual(saved["risks"], self.existing["risks"])
-        self.assertNotIn("analysis_run_id", self.contracts.documents[0])
-        # The saved risks survive, so the contract keeps its "processed" status and
-        # the failed re-run is recorded for GET /analysis/{id}/status.
+        self.assertNotIn("analysis_run_id", saved)
         self.assertEqual(self.contracts.documents[0]["status"], "processed")
         self.assertEqual(saved["last_failure"]["errors"], {"risks": "quota exhausted"})
 
@@ -261,57 +258,57 @@ class AnalysisLockTests(unittest.IsolatedAsyncioTestCase):
         self.now = datetime.now(timezone.utc)
 
     async def test_active_lease_returns_409(self):
-        contracts = FakeCollection(
+        contracts = FakeCollection([contract_document(self.oid, status="in_progress")])
+        analysis = analysis_collection(
             [
-                contract_document(
-                    self.oid,
-                    status="in_progress",
+                locked_analysis_document(
+                    self.contract_id,
                     run_id="active-run",
-                    started_at=self.now,
+                    fence=1,
                     lease_expires_at=self.now + timedelta(minutes=5),
                 )
             ]
         )
-        analysis = analysis_collection()
         analyzer = AsyncMock(return_value=make_analysis(self.contract_id))
 
         with (
             patch.object(database, "contracts_collection", contracts),
             patch.object(database, "analysis_collection", analysis),
-            patch.object(analysis_routes, "analyze_contract", new=analyzer),
+            patch.object(analysis_service, "analyze_contract", new=analyzer),
         ):
             with self.assertRaises(HTTPException) as raised:
                 await analysis_routes.analyze(
                     self.contract_id,
                     types=[AnalysisType.RISKS],
                     perspective=None,
+                    engine=None,
+                    x_llm_api_key=None,
+                    registry=fake_registry(),
                 )
 
         self.assertEqual(raised.exception.status_code, 409)
         analyzer.assert_not_awaited()
-        self.assertEqual(contracts.documents[0]["analysis_run_id"], "active-run")
-        self.assertEqual(analysis.documents, [])
+        self.assertEqual(analysis.documents[0]["analysis_run_id"], "active-run")
 
     async def test_expired_lease_can_be_acquired(self):
         expired = self.now - timedelta(minutes=5)
-        contracts = FakeCollection(
+        contracts = FakeCollection([contract_document(self.oid, status="in_progress")])
+        analysis = analysis_collection(
             [
-                contract_document(
-                    self.oid,
-                    status="in_progress",
+                locked_analysis_document(
+                    self.contract_id,
                     run_id="crashed-run",
-                    started_at=self.now - timedelta(minutes=30),
+                    fence=2,
                     lease_expires_at=expired,
                 )
             ]
         )
-        analysis = analysis_collection()
 
         with (
             patch.object(database, "contracts_collection", contracts),
             patch.object(database, "analysis_collection", analysis),
             patch.object(
-                analysis_routes,
+                analysis_service,
                 "analyze_contract",
                 new=AsyncMock(
                     return_value=make_analysis(
@@ -325,12 +322,14 @@ class AnalysisLockTests(unittest.IsolatedAsyncioTestCase):
                 self.contract_id,
                 types=[AnalysisType.RISKS],
                 perspective=None,
+                engine=None,
+                x_llm_api_key=None,
+                registry=fake_registry(),
             )
 
-        stored = contracts.documents[0]
-        self.assertEqual(stored["status"], "processed")
-        self.assertNotIn("analysis_run_id", stored)
-        self.assertNotEqual(stored.get("analysis_run_id"), "crashed-run")
+        self.assertEqual(contracts.documents[0]["status"], "processed")
+        self.assertNotIn("analysis_run_id", analysis.documents[0])
+        self.assertEqual(analysis.documents[0]["analysis_fence"], 3)
 
     async def test_concurrent_claims_allow_exactly_one_run(self):
         contracts = FakeCollection([contract_document(self.oid)])
@@ -340,8 +339,8 @@ class AnalysisLockTests(unittest.IsolatedAsyncioTestCase):
             patch.object(database, "analysis_collection", analysis),
         ):
             results = await asyncio.gather(
-                analysis_routes._claim_analysis_lock(self.contract_id),
-                analysis_routes._claim_analysis_lock(self.contract_id),
+                analysis_repo.claim_lease(self.oid),
+                analysis_repo.claim_lease(self.oid),
                 return_exceptions=True,
             )
 
@@ -349,30 +348,17 @@ class AnalysisLockTests(unittest.IsolatedAsyncioTestCase):
             result for result in results if isinstance(result, AnalysisLease)
         ]
         failures = [
-            result for result in results if isinstance(result, HTTPException)
+            result for result in results if isinstance(result, AnalysisConflictError)
         ]
         self.assertEqual(len(successes), 1)
         self.assertEqual(len(failures), 1)
-        self.assertEqual(failures[0].status_code, 409)
         self.assertEqual(len(analysis.documents), 1)
-        self.assertEqual(
-            contracts.documents[0]["analysis_run_id"],
-            successes[0].run_id,
-        )
+        self.assertEqual(analysis.documents[0]["analysis_run_id"], successes[0].run_id)
+        self.assertEqual(contracts.documents[0]["status"], "in_progress")
+        self.assertNotIn("analysis_run_id", contracts.documents[0])
 
     async def test_old_run_cannot_release_newer_run(self):
-        contracts = FakeCollection(
-            [
-                contract_document(
-                    self.oid,
-                    status="in_progress",
-                    run_id="new-run",
-                    fence=2,
-                    started_at=self.now,
-                    lease_expires_at=self.now + timedelta(minutes=5),
-                )
-            ]
-        )
+        contracts = FakeCollection([contract_document(self.oid, status="in_progress")])
         analysis = analysis_collection(
             [
                 locked_analysis_document(
@@ -389,31 +375,15 @@ class AnalysisLockTests(unittest.IsolatedAsyncioTestCase):
             patch.object(database, "contracts_collection", contracts),
             patch.object(database, "analysis_collection", analysis),
         ):
-            released = await analysis_routes._release_analysis_lock(
-                old_lease, "processed"
-            )
+            released = await analysis_repo.release_lease(old_lease, "processed")
 
         self.assertFalse(released)
-        stored = contracts.documents[0]
-        self.assertEqual(stored["status"], "in_progress")
-        self.assertEqual(stored["analysis_run_id"], "new-run")
-        self.assertIn("analysis_lease_expires_at", stored)
+        self.assertEqual(contracts.documents[0]["status"], "in_progress")
         self.assertEqual(analysis.documents[0]["analysis_run_id"], "new-run")
         self.assertEqual(analysis.documents[0]["analysis_fence"], 2)
 
     async def test_current_run_can_release_lock(self):
-        contracts = FakeCollection(
-            [
-                contract_document(
-                    self.oid,
-                    status="in_progress",
-                    run_id="current-run",
-                    fence=1,
-                    started_at=self.now,
-                    lease_expires_at=self.now + timedelta(minutes=5),
-                )
-            ]
-        )
+        contracts = FakeCollection([contract_document(self.oid, status="in_progress")])
         analysis = analysis_collection(
             [
                 locked_analysis_document(
@@ -430,35 +400,16 @@ class AnalysisLockTests(unittest.IsolatedAsyncioTestCase):
             patch.object(database, "contracts_collection", contracts),
             patch.object(database, "analysis_collection", analysis),
         ):
-            released = await analysis_routes._release_analysis_lock(lease, "failed")
+            released = await analysis_repo.release_lease(lease, "failed")
 
         self.assertTrue(released)
-        stored = contracts.documents[0]
-        self.assertEqual(stored["status"], "failed")
-        for field in (
-            "analysis_run_id",
-            "analysis_fence",
-            "analysis_started_at",
-            "analysis_lease_expires_at",
-        ):
-            self.assertNotIn(field, stored)
+        self.assertEqual(contracts.documents[0]["status"], "failed")
         self.assertNotIn("analysis_run_id", analysis.documents[0])
         self.assertEqual(analysis.documents[0]["analysis_fence"], 1)
 
     async def test_lease_is_renewed_during_long_analysis(self):
         old_deadline = self.now + timedelta(seconds=1)
-        contracts = FakeCollection(
-            [
-                contract_document(
-                    self.oid,
-                    status="in_progress",
-                    run_id="long-run",
-                    fence=1,
-                    started_at=self.now,
-                    lease_expires_at=old_deadline,
-                )
-            ]
-        )
+        contracts = FakeCollection([contract_document(self.oid, status="in_progress")])
         analysis = analysis_collection(
             [
                 locked_analysis_document(
@@ -474,11 +425,9 @@ class AnalysisLockTests(unittest.IsolatedAsyncioTestCase):
         with (
             patch.object(database, "contracts_collection", contracts),
             patch.object(database, "analysis_collection", analysis),
-            patch.object(analysis_routes, "ANALYSIS_LEASE_RENEW_INTERVAL", 0.01),
+            patch.object(analysis_service, "ANALYSIS_LEASE_RENEW_INTERVAL", 0.01),
         ):
-            task = asyncio.create_task(
-                analysis_routes._renew_analysis_lock(lease)
-            )
+            task = asyncio.create_task(analysis_service.renew_analysis_lock(lease))
             await asyncio.sleep(0.05)
             task.cancel()
             with suppress(asyncio.CancelledError):
@@ -487,9 +436,7 @@ class AnalysisLockTests(unittest.IsolatedAsyncioTestCase):
         self.assertGreater(
             analysis.documents[0]["analysis_lease_expires_at"], old_deadline
         )
-        self.assertGreater(
-            contracts.documents[0]["analysis_lease_expires_at"], old_deadline
-        )
+        self.assertNotIn("analysis_lease_expires_at", contracts.documents[0])
 
     async def test_cancelled_analysis_releases_lock(self):
         contracts = FakeCollection([contract_document(self.oid)])
@@ -501,36 +448,20 @@ class AnalysisLockTests(unittest.IsolatedAsyncioTestCase):
         with (
             patch.object(database, "contracts_collection", contracts),
             patch.object(database, "analysis_collection", analysis),
-            patch.object(analysis_routes, "analyze_contract", new=cancelled),
+            patch.object(analysis_service, "analyze_contract", new=cancelled),
         ):
             with self.assertRaises(asyncio.CancelledError):
                 await analysis_routes.analyze(
                     self.contract_id,
                     types=[AnalysisType.RISKS],
                     perspective=None,
+                    engine=None,
+                    x_llm_api_key=None,
+                    registry=fake_registry(),
                 )
 
-        stored = contracts.documents[0]
-        self.assertEqual(stored["status"], "failed")
-        self.assertNotIn("analysis_run_id", stored)
+        self.assertEqual(contracts.documents[0]["status"], "failed")
         self.assertNotIn("analysis_run_id", analysis.documents[0])
-
-    async def test_legacy_lock_without_lease_requires_manual_recovery(self):
-        contracts = FakeCollection(
-            [contract_document(self.oid, status="in_progress")]
-        )
-        analysis = analysis_collection()
-        with (
-            patch.object(database, "contracts_collection", contracts),
-            patch.object(database, "analysis_collection", analysis),
-        ):
-            with self.assertRaises(HTTPException) as raised:
-                await analysis_routes._claim_analysis_lock(self.contract_id)
-
-        self.assertEqual(raised.exception.status_code, 409)
-        self.assertIn("legacy", raised.exception.detail.lower())
-        self.assertEqual(contracts.documents[0]["status"], "in_progress")
-        self.assertEqual(analysis.documents, [])
 
     async def test_old_run_cannot_save_results_after_newer_run_takes_over(self):
         contracts = FakeCollection([contract_document(self.oid)])
@@ -549,15 +480,7 @@ class AnalysisLockTests(unittest.IsolatedAsyncioTestCase):
                     "analysis_lease_expires_at": self.now + timedelta(minutes=5),
                 }
             )
-            contracts.documents[0].update(
-                {
-                    "status": "in_progress",
-                    "analysis_run_id": "newer-run",
-                    "analysis_fence": 99,
-                    "analysis_started_at": self.now,
-                    "analysis_lease_expires_at": self.now + timedelta(minutes=5),
-                }
-            )
+            contracts.documents[0]["status"] = "in_progress"
             return make_analysis(
                 self.contract_id,
                 risks=risk_result(self.contract_id),
@@ -567,7 +490,7 @@ class AnalysisLockTests(unittest.IsolatedAsyncioTestCase):
             patch.object(database, "contracts_collection", contracts),
             patch.object(database, "analysis_collection", analysis),
             patch.object(
-                analysis_routes,
+                analysis_service,
                 "analyze_contract",
                 new=analyzer_then_newer_run,
             ),
@@ -577,13 +500,15 @@ class AnalysisLockTests(unittest.IsolatedAsyncioTestCase):
                     self.contract_id,
                     types=[AnalysisType.RISKS],
                     perspective=None,
+                    engine=None,
+                    x_llm_api_key=None,
+                    registry=fake_registry(),
                 )
 
         self.assertEqual(raised.exception.status_code, 409)
         self.assertEqual(analysis.documents[0]["risks"], existing["risks"])
         self.assertEqual(analysis.documents[0]["analysis_run_id"], "newer-run")
         self.assertEqual(analysis.documents[0]["analysis_fence"], 99)
-        self.assertEqual(contracts.documents[0]["analysis_run_id"], "newer-run")
         self.assertEqual(contracts.documents[0]["status"], "in_progress")
 
     async def test_expired_owner_cannot_overwrite_newer_fenced_results(self):
@@ -594,21 +519,14 @@ class AnalysisLockTests(unittest.IsolatedAsyncioTestCase):
             patch.object(database, "contracts_collection", contracts),
             patch.object(database, "analysis_collection", analysis),
         ):
-            lease_a = await analysis_routes._claim_analysis_lock(
-                self.contract_id, now=self.now
-            )
+            lease_a = await analysis_repo.claim_lease(self.oid)
 
-            # Run A's lease expires.  Run B then acquires a new fence.
             expired = self.now - timedelta(seconds=1)
             analysis.documents[0]["analysis_lease_expires_at"] = expired
-            contracts.documents[0]["analysis_lease_expires_at"] = expired
-            lease_b = await analysis_routes._claim_analysis_lock(
-                self.contract_id, now=self.now
-            )
+            lease_b = await analysis_repo.claim_lease(self.oid)
             self.assertGreater(lease_b.fence, lease_a.fence)
 
-            # B's result is saved first and must survive A's late write.
-            await analysis_routes._save_analysis(
+            await analysis_repo.save_analysis(
                 lease_b,
                 make_analysis(
                     self.contract_id,
@@ -619,17 +537,15 @@ class AnalysisLockTests(unittest.IsolatedAsyncioTestCase):
                     ),
                 ),
                 [AnalysisType.RISKS],
-                now=self.now,
             )
-            with self.assertRaises(analysis_routes.AnalysisLeaseLost):
-                await analysis_routes._save_analysis(
+            with self.assertRaises(AnalysisLeaseLost):
+                await analysis_repo.save_analysis(
                     lease_a,
                     make_analysis(
                         self.contract_id,
                         risks=risk_result(self.contract_id),
                     ),
                     [AnalysisType.RISKS],
-                    now=self.now,
                 )
 
             self.assertEqual(
@@ -639,9 +555,7 @@ class AnalysisLockTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(
                 analysis.documents[0]["analysis_run_id"], lease_b.run_id
             )
-            released = await analysis_routes._release_analysis_lock(
-                lease_a, "processed"
-            )
+            released = await analysis_repo.release_lease(lease_a, "processed")
             self.assertFalse(released)
             self.assertEqual(
                 analysis.documents[0]["analysis_run_id"], lease_b.run_id
@@ -655,30 +569,26 @@ class AnalysisLockTests(unittest.IsolatedAsyncioTestCase):
             patch.object(database, "contracts_collection", contracts),
             patch.object(database, "analysis_collection", analysis),
         ):
-            lease = await analysis_routes._claim_analysis_lock(
-                self.contract_id, now=self.now
-            )
-            document = await analysis_routes._save_analysis(
+            lease = await analysis_repo.claim_lease(self.oid)
+            document = await analysis_repo.save_analysis(
                 lease,
                 make_analysis(
                     self.contract_id, risks=risk_result(self.contract_id)
                 ),
                 [AnalysisType.RISKS],
-                now=self.now,
             )
             self.assertIn("risks", document)
 
             analysis.documents[0]["analysis_lease_expires_at"] = (
                 self.now - timedelta(seconds=1)
             )
-            with self.assertRaises(analysis_routes.AnalysisLeaseLost):
-                await analysis_routes._save_analysis(
+            with self.assertRaises(AnalysisLeaseLost):
+                await analysis_repo.save_analysis(
                     lease,
                     make_analysis(
                         self.contract_id, risks=risk_result(self.contract_id)
                     ),
                     [AnalysisType.RISKS],
-                    now=self.now,
                 )
 
 

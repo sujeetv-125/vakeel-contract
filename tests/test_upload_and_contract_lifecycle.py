@@ -1,7 +1,9 @@
+import asyncio
 import hashlib
 from datetime import datetime, timedelta, timezone
 
 from app.config import MAX_FILE_SIZE_BYTES, UPLOAD_BODY_OVERHEAD_BYTES
+from app.service import contracts_service
 from app.service.document_parser import DocumentParseError
 from tests.conftest import API_KEY_A, API_KEY_B, add_contract
 
@@ -45,7 +47,7 @@ class TestUploadValidation:
         def fail(*args, **kwargs):
             raise DocumentParseError("The PDF has 900 pages; the limit is 500.")
 
-        monkeypatch.setattr("app.routes.contracts.extract_text", fail)
+        monkeypatch.setattr(contracts_service, "extract_text", fail)
         response = await client.post("/contracts/upload", files=txt())
         assert response.status_code == 422
         assert "900 pages" in response.json()["detail"]
@@ -54,13 +56,13 @@ class TestUploadValidation:
         def boom(*args, **kwargs):
             raise RuntimeError("secret internal path /srv/x")
 
-        monkeypatch.setattr("app.routes.contracts.extract_text", boom)
+        monkeypatch.setattr(contracts_service, "extract_text", boom)
         response = await client.post("/contracts/upload", files=txt())
         assert response.status_code == 422
         assert "secret" not in response.text
 
     async def test_text_longer_than_the_analysis_limit_is_rejected_up_front(self, client, configure):
-        configure(GEMINI_MAX_INPUT_CHARS=100)
+        configure(MAX_CONTRACT_CHARS=100)
         response = await client.post("/contracts/upload", files=txt(body=b"word " * 200))
         assert response.status_code == 422
         assert "limit" in response.json()["detail"]
@@ -111,6 +113,39 @@ class TestDeduplicationAndRetention:
         assert second["contract_id"] == first["contract_id"]
         assert len(db.contracts.documents) == 1
 
+    async def test_concurrent_identical_uploads_deduplicate_via_unique_index(
+        self, client, db, monkeypatch
+    ):
+        original_extract = contracts_service.extract_text
+        arrived = 0
+        barrier = asyncio.Event()
+
+        def slow_extract(*args, **kwargs):
+            return original_extract(*args, **kwargs)
+
+        async def synced_threadpool(func, *args, **kwargs):
+            nonlocal arrived
+            if func is slow_extract:
+                arrived += 1
+                if arrived == 2:
+                    barrier.set()
+                await barrier.wait()
+            return func(*args, **kwargs)
+
+        monkeypatch.setattr(contracts_service, "extract_text", slow_extract)
+        monkeypatch.setattr(contracts_service, "run_in_threadpool", synced_threadpool)
+
+        first_resp, second_resp = await asyncio.gather(
+            client.post("/contracts/upload", files=txt("a.txt")),
+            client.post("/contracts/upload", files=txt("b.txt")),
+        )
+        assert first_resp.status_code == 200
+        assert second_resp.status_code == 200
+        first, second = first_resp.json(), second_resp.json()
+        assert first["contract_id"] == second["contract_id"]
+        assert sorted([first["duplicate"], second["duplicate"]]) == [False, True]
+        assert len(db.contracts.documents) == 1
+
     async def test_each_owner_gets_their_own_copy(self, client, configure, db):
         configure(AUTH_ENABLED=True, API_KEYS=f"{API_KEY_A},{API_KEY_B}")
         a = (await client.post("/contracts/upload", files=txt(), headers={"X-API-Key": API_KEY_A})).json()
@@ -124,7 +159,9 @@ class TestDeduplicationAndRetention:
         await client.post("/contracts/upload", files=txt())
         assert list(upload_dir.iterdir()) == []
 
-    async def test_original_file_can_be_retained_and_is_removed_on_delete(self, client, configure, upload_dir, db):
+    async def test_original_file_can_be_retained_and_is_removed_on_delete(
+        self, client, configure, upload_dir, db
+    ):
         configure(STORE_ORIGINAL_FILES=True)
         body = (await client.post("/contracts/upload", files=txt())).json()
         assert len(list(upload_dir.iterdir())) == 1
@@ -145,7 +182,7 @@ class TestPagination:
         ids = [
             add_contract(db, created_at=now - timedelta(minutes=index), sha256=str(index) * 64)
             for index in range(5)
-        ]  # ids[0] is the newest
+        ]
 
         page1 = (await client.get("/contracts/?limit=2&offset=0")).json()
         page2 = (await client.get("/contracts/?limit=2&offset=2")).json()

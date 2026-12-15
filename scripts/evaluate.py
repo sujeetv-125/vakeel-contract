@@ -1,0 +1,282 @@
+"""Evaluate clause-extraction precision and recall across engines.
+
+Examples:
+    python -m scripts.evaluate --engines rules
+    python -m scripts.evaluate --engines rules gemini --dataset eval/cuad_sample.json
+    python -m scripts.evaluate --engines rules --json
+"""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+from dataclasses import dataclass
+import json
+import os
+from pathlib import Path
+import sys
+from typing import Any
+
+from app.config import Settings
+from app.service.engines.base import AnalysisEngine
+from app.service.engines.registry import EngineRegistry
+from app.service.errors import ContractAnalysisError
+from app.service.orchestrator import analyze_contract
+from app.service.schemas import AnalysisType, ClauseType
+
+
+DEFAULT_DATASET = Path(__file__).resolve().parents[1] / "eval" / "cuad_sample.json"
+
+
+@dataclass(frozen=True)
+class ClauseMetrics:
+    tp: int
+    fp: int
+    fn: int
+
+    @property
+    def precision(self) -> float:
+        denom = self.tp + self.fp
+        return self.tp / denom if denom else 1.0
+
+    @property
+    def recall(self) -> float:
+        denom = self.tp + self.fn
+        return self.tp / denom if denom else 1.0
+
+    @property
+    def f1(self) -> float:
+        p, r = self.precision, self.recall
+        return (2 * p * r / (p + r)) if (p + r) else 0.0
+
+
+@dataclass(frozen=True)
+class EngineEvaluation:
+    engine: str
+    version: str
+    contracts_evaluated: int
+    per_clause: dict[ClauseType, ClauseMetrics]
+    micro: ClauseMetrics
+    macro_f1: float
+    errors: list[str]
+
+
+def compute_metrics(
+    predictions: list[tuple[set[ClauseType], set[ClauseType]]],
+) -> tuple[dict[ClauseType, ClauseMetrics], ClauseMetrics, float]:
+    """Compute per-clause, micro, and macro F1 metrics from (expected, predicted) pairs."""
+
+    per_clause: dict[ClauseType, ClauseMetrics] = {}
+    total_tp = total_fp = total_fn = 0
+
+    for clause_type in ClauseType:
+        tp = fp = fn = 0
+        for expected, predicted in predictions:
+            in_exp = clause_type in expected
+            in_pred = clause_type in predicted
+            if in_exp and in_pred:
+                tp += 1
+            elif in_pred and not in_exp:
+                fp += 1
+            elif in_exp and not in_pred:
+                fn += 1
+        per_clause[clause_type] = ClauseMetrics(tp=tp, fp=fp, fn=fn)
+        total_tp += tp
+        total_fp += fp
+        total_fn += fn
+
+    micro = ClauseMetrics(tp=total_tp, fp=total_fp, fn=total_fn)
+    active = [m for m in per_clause.values() if (m.tp + m.fp + m.fn) > 0]
+    macro_f1 = sum(m.f1 for m in active) / len(active) if active else 0.0
+    return per_clause, micro, macro_f1
+
+
+async def evaluate_engine(
+    engine: AnalysisEngine,
+    samples: list[dict[str, Any]],
+) -> EngineEvaluation:
+    """Run clause extraction on every sample and score against expected_clause_types."""
+
+    pairs: list[tuple[set[ClauseType], set[ClauseType]]] = []
+    errors: list[str] = []
+
+    for sample in samples:
+        sample_id = str(sample["id"])
+        text = str(sample["text"])
+        expected = {ClauseType(item) for item in sample["expected_clause_types"]}
+        try:
+            result = await analyze_contract(
+                sample_id,
+                text,
+                [AnalysisType.CLAUSES],
+                engine=engine,
+            )
+            predicted = (
+                {clause.clause_type for clause in result.clauses.clauses}
+                if result.clauses is not None
+                else set()
+            )
+        except ContractAnalysisError as exc:
+            errors.append(f"{sample_id}: {exc}")
+            predicted = set()
+
+        pairs.append((expected, predicted))
+
+    per_clause, micro, macro_f1 = compute_metrics(pairs)
+    return EngineEvaluation(
+        engine=engine.name,
+        version=engine.version,
+        contracts_evaluated=len(samples),
+        per_clause=per_clause,
+        micro=micro,
+        macro_f1=macro_f1,
+        errors=errors,
+    )
+
+
+def format_markdown_table(evaluations: list[EngineEvaluation]) -> str:
+    """Render a side-by-side Markdown table suitable for README documentation."""
+
+    if not evaluations:
+        return ""
+
+    header_cols = ["Clause Type"]
+    sep_cols = ["---"]
+    for ev in evaluations:
+        header_cols.extend([f"{ev.engine} P", f"{ev.engine} R", f"{ev.engine} F1"])
+        sep_cols.extend(["---:", "---:", "---:"])
+
+    lines = [
+        "| " + " | ".join(header_cols) + " |",
+        "| " + " | ".join(sep_cols) + " |",
+    ]
+
+    for clause_type in ClauseType:
+        row = [f"`{clause_type.value}`"]
+        for ev in evaluations:
+            m = ev.per_clause[clause_type]
+            row.extend([f"{m.precision:.2f}", f"{m.recall:.2f}", f"{m.f1:.2f}"])
+        lines.append("| " + " | ".join(row) + " |")
+
+    micro_row = ["**Micro avg**"]
+    for ev in evaluations:
+        m = ev.micro
+        micro_row.extend([f"**{m.precision:.2f}**", f"**{m.recall:.2f}**", f"**{m.f1:.2f}**"])
+    lines.append("| " + " | ".join(micro_row) + " |")
+
+    macro_row = ["**Macro F1**"]
+    for ev in evaluations:
+        macro_row.extend(["—", "—", f"**{ev.macro_f1:.2f}**"])
+    lines.append("| " + " | ".join(macro_row) + " |")
+
+    return "\n".join(lines)
+
+
+def _evaluation_to_dict(ev: EngineEvaluation) -> dict[str, Any]:
+    return {
+        "engine": ev.engine,
+        "version": ev.version,
+        "contracts_evaluated": ev.contracts_evaluated,
+        "per_clause": {
+            ct.value: {
+                "tp": m.tp,
+                "fp": m.fp,
+                "fn": m.fn,
+                "precision": round(m.precision, 4),
+                "recall": round(m.recall, 4),
+                "f1": round(m.f1, 4),
+            }
+            for ct, m in ev.per_clause.items()
+        },
+        "micro": {
+            "tp": ev.micro.tp,
+            "fp": ev.micro.fp,
+            "fn": ev.micro.fn,
+            "precision": round(ev.micro.precision, 4),
+            "recall": round(ev.micro.recall, 4),
+            "f1": round(ev.micro.f1, 4),
+        },
+        "macro_f1": round(ev.macro_f1, 4),
+        "errors": ev.errors,
+    }
+
+
+def _load_settings_for_cli() -> Settings:
+    # MONGODB_URI is not used by offline evaluation; supply a dummy default if unset.
+    os.environ.setdefault("MONGODB_URI", "mongodb://localhost:27017")
+    return Settings()
+
+
+async def _run(argv: list[str]) -> int:
+    parser = argparse.ArgumentParser(
+        description="Compute per-ClauseType precision/recall on a labelled contract dataset."
+    )
+    parser.add_argument(
+        "--dataset",
+        default=str(DEFAULT_DATASET),
+        help=f"Path to labelled JSON dataset (default: {DEFAULT_DATASET}).",
+    )
+    parser.add_argument(
+        "--engines",
+        nargs="+",
+        choices=["rules", "gemini", "openai_compat"],
+        default=["rules"],
+        help="Engines to evaluate (default: rules).",
+    )
+    parser.add_argument(
+        "--json",
+        dest="as_json",
+        action="store_true",
+        help="Emit structured JSON instead of a Markdown table.",
+    )
+    args = parser.parse_args(argv)
+
+    dataset_path = Path(args.dataset)
+    raw_dataset = await asyncio.to_thread(dataset_path.read_text, encoding="utf-8")
+    payload = json.loads(raw_dataset)
+    samples = payload.get("contracts") or []
+    if not samples:
+        print("Error: dataset contains no contracts.", file=sys.stderr)
+        return 1
+
+    settings = _load_settings_for_cli()
+    registry = EngineRegistry.from_settings(settings)
+
+    evaluations: list[EngineEvaluation] = []
+    try:
+        for engine_name in dict.fromkeys(args.engines):
+            engine = registry.resolve(engine_name)
+            evaluations.append(await evaluate_engine(engine, samples))
+    except ContractAnalysisError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1
+    finally:
+        await registry.aclose()
+
+    if args.as_json:
+        print(
+            json.dumps(
+                {
+                    "dataset": payload.get("dataset"),
+                    "version": payload.get("version"),
+                    "evaluations": [_evaluation_to_dict(ev) for ev in evaluations],
+                },
+                indent=2,
+            )
+        )
+    else:
+        print(
+            f"Dataset: {payload.get('dataset', dataset_path.name)} "
+            f"({len(samples)} contracts)\n"
+        )
+        print(format_markdown_table(evaluations))
+        for ev in evaluations:
+            if ev.errors:
+                print(f"\nErrors ({ev.engine}):", file=sys.stderr)
+                for err in ev.errors:
+                    print(f"  - {err}", file=sys.stderr)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(asyncio.run(_run(sys.argv[1:])))

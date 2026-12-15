@@ -1,5 +1,28 @@
 # Changelog
 
+## 0.2.0
+
+### Added
+- **Multi-engine architecture (`app/service/engines/`):** per-section `AnalysisEngine` protocol, lifespan-injected `EngineRegistry` on `app.state`, and `ANALYZER=auto|rules|gemini|openai_compat`.
+- **Offline YAML Rules Engine (`rules/core.yaml`, `rules/in.yaml`):** clause segmenter, bounded-regex loader (ReDoS-guarded), perspective-aware risk scoring, and an Indian law pack (Sections 27, 28, and 74 of the Indian Contract Act, 1872; Section 12(5) of the Arbitration and Conciliation Act, 1996; Section 35 of the Indian Stamp Act, 1899). Runs in `asyncio.to_thread` with zero external API keys.
+- **OpenAI-compatible LLM adapter (`OpenAICompatAnalyzer`):** supports OpenAI, Groq, OpenRouter, Ollama, and vLLM via server-only `OPENAI_COMPAT_BASE_URL`/`OPENAI_COMPAT_MODEL` with optional in-memory `X-LLM-API-Key` header override.
+- **Per-section fallback (`FALLBACK_TO_RULES=true`):** failed LLM sections degrade individually to the rules engine, recording `section_meta.<section>.engine = "rules"`, an explanatory warning, and `status: "partial"`.
+- **Per-section provenance:** `section_meta.<section>` (`engine`, `model`, `version`, `analyzed_at`) plus `engine` and `engine_version` on `ContractAnalysis` and `last_run`.
+- **Post-hoc evidence offsets:** `extract_document()` captures 1-based PDF `page_offsets`, and `_verify_clause_quotes()` attaches `char_start`, `char_end`, and `page` to extracted clauses after generation (without adding offset/page fields to LLM schemas).
+- **Evaluation harness & samples:** `scripts/evaluate.py`, `eval/cuad_sample.json`, `samples/`, `make demo`, `make eval`, golden-file tests, parametrized multi-engine contract tests, and a no-secrets `ANALYZER=rules` CI job.
+
+### Changed
+- **Clean layering (`app/repository/`, `app/service/`):** thin HTTP routes translate domain exceptions into HTTP status codes; upload, analysis execution, and MongoDB lease persistence live in dedicated service and repository modules.
+- **Single source of truth for leases:** lease fields live exclusively in `analysis`; `contracts` stores only the public `status` mirror.
+- **Settings consolidation:** removed duplicate `gemini_analyze.Settings`; renamed `GEMINI_MAX_INPUT_CHARS` to `MAX_CONTRACT_CHARS` (legacy env alias retained); `GEMINI_API_KEY` is now optional.
+- **Engine resolution before lease claim:** unconfigured engine requests return `422` immediately before claiming any lease.
+
+### Fixed
+- Prompt delimiter regex now matches whitespace before the slash (`<\s*/?\s*contract\s*>`).
+- Background job concurrency cap reserves slots synchronously before `await` calls so concurrent requests cannot race past `MAX_CONCURRENT_JOBS`.
+- Concurrent identical uploads deduplicate atomically via a unique partial index on `contracts(owner_id, sha256)` and `DuplicateKeyError` handling.
+- Removed unused `now=` parameters, legacy-lock dead code, and duplicate `mongo_id`/`_id` alias on `ContractPublic`.
+
 ## 1.1.0
 
 ### Added

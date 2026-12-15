@@ -2,7 +2,7 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Literal, Optional
 
-from pydantic import Field, SecretStr, field_validator
+from pydantic import AliasChoices, Field, SecretStr, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -28,6 +28,8 @@ UPLOAD_DIR = PROJECT_ROOT / "uploads"
 
 DEFAULT_GEMINI_MODEL = "gemini-3.8-flash"
 
+AnalyzerChoice = Literal["auto", "rules", "gemini", "openai_compat"]
+
 
 class ConfigurationError(RuntimeError):
     """The application is configured in a way that is unsafe to start with."""
@@ -36,9 +38,8 @@ class ConfigurationError(RuntimeError):
 class Settings(BaseSettings):
     """Application settings, validated once during startup.
 
-    Environment variable names are unchanged.  Dotenv files are read from
-    ``app/.env`` and then the project root, so root values win when both files
-    define the same key (matching the previous load order).
+    Dotenv files are read from ``app/.env`` and then the project root, so root
+    values win when both files define the same key.
     """
 
     model_config = SettingsConfigDict(
@@ -98,7 +99,7 @@ class Settings(BaseSettings):
         description="Maximum background analysis jobs running in this process.",
     )
 
-    # Uploads
+    # Uploads & contract bounds
     store_original_files: bool = Field(
         default=False,
         validation_alias="STORE_ORIGINAL_FILES",
@@ -109,11 +110,29 @@ class Settings(BaseSettings):
         gt=0,
         validation_alias="MAX_PDF_PAGES",
     )
+    max_contract_chars: int = Field(
+        default=2_000_000,
+        gt=0,
+        validation_alias=AliasChoices("MAX_CONTRACT_CHARS", "GEMINI_MAX_INPUT_CHARS"),
+        description="Maximum extracted character count accepted for upload and analysis.",
+    )
 
     # Logging
     log_format: Literal["text", "json"] = Field(
         default="text",
         validation_alias="LOG_FORMAT",
+    )
+
+    # Analyzer selection & degradation
+    analyzer: AnalyzerChoice = Field(
+        default="auto",
+        validation_alias="ANALYZER",
+        description="Default analysis engine: auto, rules, gemini, or openai_compat.",
+    )
+    fallback_to_rules: bool = Field(
+        default=True,
+        validation_alias="FALLBACK_TO_RULES",
+        description="When an LLM section fails, run the rules engine for that section only.",
     )
 
     # Gemini
@@ -140,15 +159,15 @@ class Settings(BaseSettings):
         le=10,
         validation_alias="GEMINI_MAX_RETRIES",
     )
+    gemini_retry_base_delay: float = Field(
+        default=1.0,
+        ge=0,
+        validation_alias="GEMINI_RETRY_BASE_DELAY",
+    )
     gemini_max_output_tokens: int = Field(
         default=16384,
         gt=0,
         validation_alias="GEMINI_MAX_OUTPUT_TOKENS",
-    )
-    gemini_max_input_chars: int = Field(
-        default=2_000_000,
-        gt=0,
-        validation_alias="GEMINI_MAX_INPUT_CHARS",
     )
     gemini_max_concurrency: int = Field(
         default=4,
@@ -179,6 +198,58 @@ class Settings(BaseSettings):
         validation_alias="GEMINI_THINKING_LEVEL",
     )
 
+    # OpenAI-compatible provider (OpenAI, Groq, OpenRouter, Ollama, vLLM)
+    openai_compat_base_url: Optional[str] = Field(
+        default=None,
+        validation_alias="OPENAI_COMPAT_BASE_URL",
+        description="Server-configured OpenAI-compatible base URL, e.g. http://localhost:11434/v1.",
+    )
+    openai_compat_model: Optional[str] = Field(
+        default=None,
+        validation_alias="OPENAI_COMPAT_MODEL",
+        description="Model name for the OpenAI-compatible endpoint.",
+    )
+    openai_compat_api_key: Optional[SecretStr] = Field(
+        default=None,
+        validation_alias="OPENAI_COMPAT_API_KEY",
+        description="Optional server API key (not required for local Ollama/vLLM).",
+    )
+    openai_compat_timeout_seconds: float = Field(
+        default=120.0,
+        gt=0,
+        validation_alias="OPENAI_COMPAT_TIMEOUT_SECONDS",
+    )
+    openai_compat_max_retries: int = Field(
+        default=2,
+        ge=0,
+        le=10,
+        validation_alias="OPENAI_COMPAT_MAX_RETRIES",
+    )
+    openai_compat_retry_base_delay: float = Field(
+        default=1.0,
+        ge=0,
+        validation_alias="OPENAI_COMPAT_RETRY_BASE_DELAY",
+    )
+    openai_compat_max_output_tokens: int = Field(
+        default=8192,
+        gt=0,
+        validation_alias="OPENAI_COMPAT_MAX_OUTPUT_TOKENS",
+    )
+    openai_compat_max_concurrency: int = Field(
+        default=4,
+        ge=1,
+        le=32,
+        validation_alias="OPENAI_COMPAT_MAX_CONCURRENCY",
+    )
+
+    @field_validator("analyzer", mode="before")
+    @classmethod
+    def _normalize_analyzer(cls, value: object) -> object:
+        if isinstance(value, str):
+            cleaned = value.strip().lower()
+            return cleaned or "auto"
+        return value
+
     @field_validator("gemini_model", mode="before")
     @classmethod
     def _default_model_for_blank(cls, value: object) -> object:
@@ -189,6 +260,7 @@ class Settings(BaseSettings):
     @field_validator(
         "gemini_fallback_model",
         "gemini_thinking_level",
+        "openai_compat_model",
         mode="before",
     )
     @classmethod
@@ -196,6 +268,18 @@ class Settings(BaseSettings):
         if isinstance(value, str):
             value = value.strip()
             return value or None
+        return value
+
+    @field_validator("openai_compat_base_url", mode="before")
+    @classmethod
+    def _validate_openai_compat_base_url(cls, value: object) -> object:
+        if isinstance(value, str):
+            cleaned = value.strip().rstrip("/")
+            if not cleaned:
+                return None
+            if not cleaned.startswith(("http://", "https://")):
+                raise ValueError("OPENAI_COMPAT_BASE_URL must start with http:// or https://.")
+            return cleaned
         return value
 
     @field_validator("gemini_store", mode="before")
@@ -252,6 +336,15 @@ class Settings(BaseSettings):
             if value:
                 return value
         return None
+
+    @property
+    def openai_compat_api_key_value(self) -> Optional[str]:
+        """Return OPENAI_COMPAT_API_KEY when non-blank."""
+
+        if self.openai_compat_api_key is None:
+            return None
+        value = self.openai_compat_api_key.get_secret_value().strip()
+        return value or None
 
 
 @lru_cache(maxsize=1)

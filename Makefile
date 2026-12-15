@@ -1,9 +1,9 @@
-.PHONY: help install lint typecheck test cov check run up down integration audit
+.PHONY: help install lint typecheck test cov check run demo eval up down integration audit
 
 PYTHON ?= python
 
 help:           ## Show this help
-	@grep -E '^[a-z-]+:.*##' $(MAKEFILE_LIST) | awk -F':.*## ' '{printf "  %-12s %s\n", $$1, $$2}'
+	@grep -E '^[a-z-]+:.*##' $(MAKEFILE_LIST) | awk -F':.*## ' '{printf "  %-12s %s\n", $$1,$$2}'
 
 install:        ## Install runtime + dev dependencies
 	$(PYTHON) -m pip install -r requirements-dev.txt
@@ -24,6 +24,14 @@ check: lint typecheck cov   ## Everything CI runs, locally
 
 run:            ## Start the API with auto-reload
 	uvicorn app.main:app --reload
+
+demo:           ## Run an offline rules-engine demo on samples/indian_msa.txt (no API keys needed)
+	MONGODB_URI=mongodb://localhost:27017 ANALYZER=rules \
+		$(PYTHON) -m scripts.analyze_contract samples/indian_msa.txt --perspective "the Vendor"
+
+eval:           ## Run precision/recall evaluation on eval/cuad_sample.json (rules baseline)
+	MONGODB_URI=mongodb://localhost:27017 \
+		$(PYTHON) -m scripts.evaluate --engines rules
 
 up:             ## Start MongoDB in Docker
 	docker compose up -d mongodb

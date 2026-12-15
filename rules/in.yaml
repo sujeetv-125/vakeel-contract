@@ -1,0 +1,89 @@
+pack: in
+version: "2026-12-15.1"
+description: "India-specific contract rules grounded in the Indian Contract Act, 1872 and Arbitration and Conciliation Act, 1996."
+activate_if:
+  - '\bindia\b'
+  - '\bindian\b'
+  - '\binr\b'
+  - '\brupees?\b'
+  - '₹'
+  - '\brs\.?\s*\d'
+  - '\bgst\b'
+  - '\b(?:mumbai|new\s+delhi|delhi|bengaluru|bangalore|chennai|hyderabad|pune|kolkata|ahmedabad|noida|gurugram|gurgaon)\b'
+  - '\barbitration\s+and\s+conciliation\s+act\b'
+  - '\bindian\s+contract\s+act\b'
+rules:
+  - id: in.clause.payment_inr_gst
+    kind: clause
+    clause_type: payment
+    description: "Indian currency (INR/Rupees) payment or GST/TDS tax terms."
+    any_of:
+      - '(?:₹|\binr\b|\brs\.?|\brupees?\b)[^.\n]{0,80}\b(?:pay|payable|paid|fee|fees|gst|tds|tax)\b'
+      - '\b(?:gst|goods\s+and\s+services\s+tax|tds|tax\s+deducted\s+at\s+source)\b[^.\n]{0,80}\b(?:applicable|extra|deduct|invoice|pay)\b'
+
+  - id: in.clause.governing_law_india
+    kind: clause
+    clause_type: governing_law_jurisdiction
+    description: "Indian governing law, courts, or Arbitration and Conciliation Act, 1996 clause."
+    any_of:
+      - '\blaws?\s+of\s+india\b'
+      - '\barbitration\s+and\s+conciliation\s+act,?\s*(?:1996)?\b'
+      - '\bcourts?\s+(?:at|in|of)\s+(?:mumbai|new\s+delhi|delhi|bengaluru|bangalore|chennai|hyderabad|pune|kolkata)\b'
+
+  - id: in.risk.post_termination_non_compete
+    kind: risk
+    category: legal
+    severity: high
+    affects: [employee, contractor, vendor, client]
+    description: "Post-termination non-compete restriction may be void under Section 27 of the Indian Contract Act, 1872."
+    explanation: "Under Section 27 of the Indian Contract Act, 1872, agreements in restraint of trade are generally void beyond the narrow statutory exception for the sale of goodwill of a business; post-termination non-compete covenants are typically unenforceable in Indian courts."
+    mitigation: "Replace post-termination non-competes with narrowly tailored confidentiality, IP protection, and reasonable non-solicitation covenants, and consult Indian counsel."
+    any_of:
+      - '\b(?:non-?compete|not\s+compete|refrain\s+from\s+competing|similar\s+or\s+competing\s+business)\b[^.\n]{0,90}\b(?:after|following|post-?|upon)\s+(?:termination|expiry|cessation|leaving)\b'
+      - '\b(?:after|following|upon)\s+(?:termination|expiry|cessation)\b[^.\n]{0,90}\b(?:non-?compete|not\s+engage\s+in\s+(?:any\s+)?competing|not\s+compete)\b'
+
+  - id: in.risk.restraint_of_legal_proceedings
+    kind: risk
+    category: legal
+    severity: high
+    affects: [client, vendor, contractor, employee]
+    description: "Clause restricting legal remedies or shortening the statutory limitation period may be void under Section 28 of the Indian Contract Act, 1872."
+    explanation: "Section 28 of the Indian Contract Act, 1872 renders void contractual terms that restrict a party from enforcing legal rights through ordinary tribunals or that curtail the statutory period of limitation."
+    mitigation: "Remove any restriction on approaching courts/tribunals and remove clauses that shorten statutory limitation periods below the Limitation Act, 1963."
+    any_of:
+      - '\b(?:claim|action|suit|proceeding)\b[^.\n]{0,80}\b(?:must\s+be\s+brought|barred|extinguished|waived)\b[^.\n]{0,60}\b(?:within\s+\d{1,2}\s+(?:days?|months?)|one\s+year)\b'
+      - '\b(?:waives?|forfeits?)\b[^.\n]{0,60}\b(?:all\s+rights?\s+to\s+(?:sue|approach\s+(?:any\s+)?court|legal\s+proceedings?))\b'
+
+  - id: in.risk.penalty_liquidated_damages
+    kind: risk
+    category: financial
+    severity: medium
+    affects: [vendor, contractor, client]
+    description: "Penalty or liquidated-damages stipulation is subject to reasonable-compensation review under Section 74 of the Indian Contract Act, 1872."
+    explanation: "Under Section 74 of the Indian Contract Act, 1872, courts award reasonable compensation not exceeding the named sum rather than automatically enforcing purely punitive penalties."
+    mitigation: "Draft damages as a genuine pre-estimate of loss, remove punitive 'penalty' wording, and cap exposure proportionately."
+    any_of:
+      - '\b(?:liquidated\s+damages|penalty\s+of|penal\s+(?:interest|sum|damages)|forfeit(?:ure)?\s+of)\b[^.\n]{0,80}\b(?:breach|default|delay|non-?performance|%|inr|rs\.?|₹|rupees?)\b'
+
+  - id: in.risk.unilateral_arbitrator_appointment
+    kind: risk
+    category: legal
+    severity: high
+    affects: [client, vendor, contractor]
+    description: "Unilateral appointment of a sole arbitrator conflicts with Section 12(5) of the Arbitration and Conciliation Act, 1996."
+    explanation: "Indian Supreme Court precedent under Section 12(5) and the Seventh Schedule of the Arbitration and Conciliation Act, 1996 invalidates clauses giving one interested party the unilateral right to appoint a sole arbitrator."
+    mitigation: "Provide for mutual appointment of a sole arbitrator, a three-member tribunal where each party appoints one arbitrator, or appointment by an independent arbitral institution."
+    any_of:
+      - '\bsole\s+arbitrator\b[^.\n]{0,80}\b(?:appointed\s+(?:solely\s+)?by|nominated\s+(?:solely\s+)?by)\b[^.\n]{0,60}\b(?:the\s+company|the\s+client|the\s+vendor|first\s+party|one\s+party)\b'
+      - '\b(?:sole\s+discretion|exclusive\s+right)\b[^.\n]{0,60}\b(?:appoint|nominate)\b[^.\n]{0,40}\barbitrator\b'
+
+  - id: in.risk.unstamped_execution
+    kind: risk
+    category: compliance
+    severity: low
+    affects: [client, vendor]
+    description: "Document references stamp duty or unstamped execution; verify compliance under the Indian Stamp Act, 1899."
+    explanation: "Under Section 35 of the Indian Stamp Act, 1899 (and applicable state stamp statutes), instruments chargeable with stamp duty are inadmissible in evidence unless duly stamped."
+    mitigation: "Confirm applicable state stamp duty is paid prior to or at execution and allocate stamp-duty cost explicitly."
+    any_of:
+      - '\b(?:stamp\s+duty|unstamped|insufficiently\s+stamped|non-?judicial\s+stamp\s+paper)\b'

@@ -14,8 +14,9 @@ from app.database import close_db, init_db, ping_db
 from app.logging_config import configure_logging
 from app.middleware import MaxBodySizeMiddleware, RequestIdMiddleware
 from app.routes.analysis import router as analysis_router
-from app.routes.analysis import shutdown_background_jobs
 from app.routes.contracts import router as contracts_router
+from app.service.analysis_service import shutdown_background_jobs
+from app.service.engines.registry import EngineRegistry
 
 
 configure_logging()
@@ -31,11 +32,13 @@ async def lifespan(app: FastAPI):
             "AUTH_ENABLED=false: the API is running WITHOUT authentication. "
             "Use this for local experiments only."
         )
+    app.state.engine_registry = EngineRegistry.from_settings(settings)
     await init_db()                          # runs on startup
     try:
         yield
     finally:
         await shutdown_background_jobs()     # let running analyses finish or release leases
+        await app.state.engine_registry.aclose()
         await close_db()                     # runs on shutdown
 
 

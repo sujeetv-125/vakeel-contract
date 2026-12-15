@@ -1,4 +1,6 @@
+from dataclasses import dataclass, field
 from pathlib import Path
+import re
 
 from charset_normalizer import from_bytes
 from pypdf import PdfReader
@@ -9,7 +11,20 @@ class DocumentParseError(ValueError):
     """A document cannot be parsed. The message is safe to show to API clients."""
 
 
+@dataclass(frozen=True)
+class ParsedDocument:
+    """Extracted contract text along with optional 1-based PDF page spans."""
+
+    text: str
+    page_offsets: list[dict[str, int]] = field(default_factory=list)
+
+
 _SNIFF_BYTES = 8192
+
+
+def _normalize_page_text(raw: str) -> str:
+    cleaned = raw.replace("\x00", "").replace("\r\n", "\n").replace("\r", "\n")
+    return re.sub(r"\n{4,}", "\n\n\n", cleaned)
 
 
 def detect_content_mismatch(path: str | Path, extension: str) -> str | None:
@@ -66,43 +81,30 @@ def _decode_text_file(path: Path) -> str:
         ) from exc
 
 
-def extract_text(file_path: str | Path, *, max_pages: int | None = None) -> str:
-    """
-    Extract text from a PDF or TXT document.
-
-    Args:
-        file_path: Path to the uploaded document.
-        max_pages: Optional page cap for PDFs; larger documents are rejected
-            before any text is extracted.
-
-    Returns:
-        Extracted text as a string.
-
-    Raises:
-        FileNotFoundError: If the document does not exist.
-        DocumentParseError (a ValueError): If the file is unsupported, invalid,
-            encrypted, too large, or contains no extractable text.
-    """
+def extract_document(
+    file_path: str | Path,
+    *,
+    max_pages: int | None = None,
+) -> ParsedDocument:
+    """Extract text and (for PDFs) per-page character offsets from a document."""
 
     path = Path(file_path)
 
-    # 1. Validate file existence
     if not path.exists() or not path.is_file():
         raise FileNotFoundError(f"Document not found: {path}")
 
-    # 2. Identify file type
     extension = path.suffix.lower()
 
-    # 3. Extract text from TXT
     if extension == ".txt":
-        text = _decode_text_file(path)
+        text = _decode_text_file(path).strip()
+        if not text:
+            raise DocumentParseError("No extractable text found in the document.")
+        return ParsedDocument(text=text, page_offsets=[])
 
-    # 4. Extract text from PDF
-    elif extension == ".pdf":
+    if extension == ".pdf":
         try:
             reader = PdfReader(str(path))
 
-            # Check whether PDF is encrypted
             if reader.is_encrypted:
                 raise DocumentParseError("Encrypted PDF files are not supported.")
 
@@ -111,25 +113,55 @@ def extract_text(file_path: str | Path, *, max_pages: int | None = None) -> str:
                     f"The PDF has {len(reader.pages)} pages; the limit is {max_pages}."
                 )
 
-            extracted_pages = []
-            for page in reader.pages:
+            extracted_pages: list[tuple[int, str]] = []
+            for page_number, page in enumerate(reader.pages, start=1):
                 page_text = page.extract_text()
                 if page_text:
-                    extracted_pages.append(page_text)
+                    normalized = _normalize_page_text(page_text)
+                    if normalized.strip():
+                        extracted_pages.append((page_number, normalized))
         except PyPdfError as exc:
             raise DocumentParseError(
                 "The PDF could not be read; it may be corrupt."
             ) from exc
 
-        text = "\n\n".join(extracted_pages)
+        if not extracted_pages:
+            raise DocumentParseError("No extractable text found in the document.")
 
-    else:
-        raise DocumentParseError("Unsupported file format. Only PDF and TXT are supported.")
+        parts: list[str] = []
+        raw_spans: list[tuple[int, int, int]] = []
+        cursor = 0
+        for index, (page_number, page_text) in enumerate(extracted_pages):
+            if index > 0:
+                parts.append("\n\n")
+                cursor += 2
+            start = cursor
+            parts.append(page_text)
+            cursor += len(page_text)
+            raw_spans.append((page_number, start, cursor))
 
-    # 5. Validate extracted text
-    text = text.strip()
+        joined = "".join(parts)
+        lead_trim = len(joined) - len(joined.lstrip())
+        text = joined.strip()
+        if not text:
+            raise DocumentParseError("No extractable text found in the document.")
 
-    if not text:
-        raise DocumentParseError("No extractable text found in the document.")
+        text_len = len(text)
+        page_offsets: list[dict[str, int]] = []
+        for page_number, raw_start, raw_end in raw_spans:
+            adj_start = max(0, min(text_len, raw_start - lead_trim))
+            adj_end = max(adj_start, min(text_len, raw_end - lead_trim))
+            if adj_end > adj_start:
+                page_offsets.append(
+                    {"page": page_number, "start": adj_start, "end": adj_end}
+                )
 
-    return text
+        return ParsedDocument(text=text, page_offsets=page_offsets)
+
+    raise DocumentParseError("Unsupported file format. Only PDF and TXT are supported.")
+
+
+def extract_text(file_path: str | Path, *, max_pages: int | None = None) -> str:
+    """Extract text from a PDF or TXT document."""
+
+    return extract_document(file_path, max_pages=max_pages).text

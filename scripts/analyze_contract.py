@@ -1,9 +1,6 @@
 """Analyze a contract text file from the command line.
 
     python -m scripts.analyze_contract contract.txt --types risks summary
-
-Requires the same environment variables as the API (GEMINI_API_KEY, MONGODB_URI is
-only needed because settings are validated together; any placeholder works here).
 """
 
 import argparse
@@ -14,13 +11,15 @@ import os
 import sys
 from pathlib import Path
 
-from app.service import gemini_analyze
-from app.service.gemini_analyze import ContractAnalysisError, analyze_contract
+from app.config import get_settings
+from app.service.engines.registry import EngineRegistry
+from app.service.errors import ContractAnalysisError
+from app.service.orchestrator import analyze_contract
 from app.service.schemas import AnalysisType
 
 
 async def _run(argv: list[str]) -> int:
-    parser = argparse.ArgumentParser(description="Analyze a contract text file with Gemini.")
+    parser = argparse.ArgumentParser(description="Analyze a contract text file.")
     parser.add_argument("file", help="Path to a UTF-8 text file containing the contract.")
     parser.add_argument("--id", default=None, help="Contract id (default: file name).")
     parser.add_argument(
@@ -30,18 +29,30 @@ async def _run(argv: list[str]) -> int:
         help="Analyses to run (default: all).",
     )
     parser.add_argument("--perspective", help='Assess risk for this party, e.g. "the Client".')
+    parser.add_argument(
+        "--engine",
+        choices=["rules", "gemini", "openai_compat"],
+        default=None,
+        help="Engine override (default: ANALYZER setting).",
+    )
     parser.add_argument("--out", help="Write JSON here instead of stdout.")
     args = parser.parse_args(argv)
 
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     text = await asyncio.to_thread(Path(args.file).read_text, encoding="utf-8")
 
+    settings = get_settings()
+    registry = EngineRegistry.from_settings(settings)
+
     try:
+        engine = registry.resolve(args.engine)
         result = await analyze_contract(
             args.id or os.path.basename(args.file),
             text,
             args.types,
             perspective=args.perspective,
+            engine=engine,
+            max_input_chars=settings.max_contract_chars,
         )
     except ContractAnalysisError as exc:
         print(f"Error: {exc}", file=sys.stderr)
@@ -49,9 +60,7 @@ async def _run(argv: list[str]) -> int:
             print(f"  - {name}: {message}", file=sys.stderr)
         return 1
     finally:
-        close = getattr(getattr(gemini_analyze._client, "aio", None), "aclose", None)
-        if close is not None:
-            await close()
+        await registry.aclose()
 
     payload = json.dumps(result.model_dump(mode="json"), indent=2, ensure_ascii=False)
     if args.out:

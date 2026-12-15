@@ -1,13 +1,8 @@
-"""Real MongoDB integration tests for fenced analysis leases.
+"""Real MongoDB integration tests for fenced analysis leases and unique indexes.
 
-These tests are skipped unless ``VAKEEL_TEST_MONGODB_URI`` points at a
-disposable MongoDB instance.  They never read application settings, dotenv
-files, the application's normal database, or its upload directory.  Every test
-creates and drops a unique database whose name starts with
-``vakeel_lease_it_``.
+Skipped unless ``VAKEEL_TEST_MONGODB_URI`` points at a disposable MongoDB instance.
 
-Example (the helper script starts an isolated container for you):
-
+Example:
     ./tests/run_mongodb_integration.sh
 """
 
@@ -20,13 +15,14 @@ import unittest
 import uuid
 
 from bson import ObjectId
-from fastapi import HTTPException
 from pymongo import AsyncMongoClient
 from pymongo.errors import DuplicateKeyError, InvalidOperation
 
 from app import database as database_module
 from app.database import ensure_indexes, recover_stale_analysis_locks
-from app.routes import analysis as analysis_routes
+from app.repository import analysis as analysis_repo
+from app.repository.analysis import AnalysisLease
+from app.service.errors import AnalysisConflictError, AnalysisLeaseLost
 from app.service.schemas import (
     AnalysisStatus,
     AnalysisType,
@@ -106,14 +102,10 @@ class MongoLeaseIntegrationTests(unittest.IsolatedAsyncioTestCase):
         )
         return oid
 
-    async def _expire_lease(self, oid: ObjectId, contract_id: str) -> None:
+    async def _expire_lease(self, contract_id: str) -> None:
         expired = {"$subtract": ["$$NOW", 1000]}
         await self.analysis.update_one(
             {"contract_id": contract_id},
-            [{"$set": {"analysis_lease_expires_at": expired}}],
-        )
-        await self.contracts.update_one(
-            {"_id": oid},
             [{"$set": {"analysis_lease_expires_at": expired}}],
         )
 
@@ -121,12 +113,11 @@ class MongoLeaseIntegrationTests(unittest.IsolatedAsyncioTestCase):
         oid = await self._insert_contract()
         contract_id = str(oid)
 
-        first = await analysis_routes._claim_analysis_lock(contract_id)
+        first = await analysis_repo.claim_lease(oid)
         self.assertEqual(first.fence, 1)
 
-        with self.assertRaises(HTTPException) as active_error:
-            await analysis_routes._claim_analysis_lock(contract_id)
-        self.assertEqual(active_error.exception.status_code, 409)
+        with self.assertRaises(AnalysisConflictError):
+            await analysis_repo.claim_lease(oid)
 
         stored = await self.analysis.find_one({"contract_id": contract_id})
         self.assertEqual(stored["analysis_run_id"], first.run_id)
@@ -134,8 +125,13 @@ class MongoLeaseIntegrationTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsInstance(stored["analysis_started_at"], datetime)
         self.assertIsInstance(stored["analysis_lease_expires_at"], datetime)
 
-        await self._expire_lease(oid, contract_id)
-        second = await analysis_routes._claim_analysis_lock(contract_id)
+        stored_contract = await self.contracts.find_one({"_id": oid})
+        self.assertEqual(stored_contract["status"], "in_progress")
+        self.assertNotIn("analysis_run_id", stored_contract)
+        self.assertNotIn("analysis_lease_expires_at", stored_contract)
+
+        await self._expire_lease(contract_id)
+        second = await analysis_repo.claim_lease(oid)
         self.assertEqual(second.fence, 2)
         self.assertNotEqual(second.run_id, first.run_id)
 
@@ -150,18 +146,16 @@ class MongoLeaseIntegrationTests(unittest.IsolatedAsyncioTestCase):
             contract_id = str(oid)
 
             results = await asyncio.gather(
-                analysis_routes._claim_analysis_lock(contract_id),
-                analysis_routes._claim_analysis_lock(contract_id),
+                analysis_repo.claim_lease(oid),
+                analysis_repo.claim_lease(oid),
                 return_exceptions=True,
             )
 
             successes = [
-                result
-                for result in results
-                if isinstance(result, analysis_routes.AnalysisLease)
+                result for result in results if isinstance(result, AnalysisLease)
             ]
             conflicts = [
-                result for result in results if getattr(result, "status_code", 0) == 409
+                result for result in results if isinstance(result, AnalysisConflictError)
             ]
             self.assertEqual(len(successes), 1)
             self.assertEqual(len(conflicts), 1)
@@ -178,20 +172,20 @@ class MongoLeaseIntegrationTests(unittest.IsolatedAsyncioTestCase):
         oid = await self._insert_contract()
         contract_id = str(oid)
 
-        old_lease = await analysis_routes._claim_analysis_lock(contract_id)
-        await self._expire_lease(oid, contract_id)
-        new_lease = await analysis_routes._claim_analysis_lock(contract_id)
+        old_lease = await analysis_repo.claim_lease(oid)
+        await self._expire_lease(contract_id)
+        new_lease = await analysis_repo.claim_lease(oid)
         self.assertGreater(new_lease.fence, old_lease.fence)
 
-        saved = await analysis_routes._save_analysis(
+        saved = await analysis_repo.save_analysis(
             new_lease,
             make_analysis(contract_id, "new run result"),
             [AnalysisType.RISKS],
         )
         self.assertEqual(saved["risks"]["overall_rationale"], "new run result")
 
-        with self.assertRaises(analysis_routes.AnalysisLeaseLost):
-            await analysis_routes._save_analysis(
+        with self.assertRaises(AnalysisLeaseLost):
+            await analysis_repo.save_analysis(
                 old_lease,
                 make_analysis(contract_id, "stale run result"),
                 [AnalysisType.RISKS],
@@ -202,15 +196,11 @@ class MongoLeaseIntegrationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(stored["analysis_run_id"], new_lease.run_id)
         self.assertEqual(stored["analysis_fence"], new_lease.fence)
 
-        self.assertFalse(
-            await analysis_routes._release_analysis_lock(old_lease, "processed")
-        )
+        self.assertFalse(await analysis_repo.release_lease(old_lease, "processed"))
         stored = await self.analysis.find_one({"contract_id": contract_id})
         self.assertEqual(stored["analysis_run_id"], new_lease.run_id)
 
-        self.assertTrue(
-            await analysis_routes._release_analysis_lock(new_lease, "processed")
-        )
+        self.assertTrue(await analysis_repo.release_lease(new_lease, "processed"))
         stored = await self.analysis.find_one({"contract_id": contract_id})
         self.assertNotIn("analysis_run_id", stored)
         self.assertNotIn("analysis_lease_expires_at", stored)
@@ -220,16 +210,16 @@ class MongoLeaseIntegrationTests(unittest.IsolatedAsyncioTestCase):
         oid = await self._insert_contract()
         contract_id = str(oid)
 
-        first = await analysis_routes._claim_analysis_lock(contract_id)
-        await analysis_routes._save_analysis(
+        first = await analysis_repo.claim_lease(oid)
+        await analysis_repo.save_analysis(
             first,
             make_analysis(contract_id, "first run risks"),
             [AnalysisType.RISKS],
         )
-        await self._expire_lease(oid, contract_id)
+        await self._expire_lease(contract_id)
 
-        second = await analysis_routes._claim_analysis_lock(contract_id)
-        saved = await analysis_routes._save_analysis(
+        second = await analysis_repo.claim_lease(oid)
+        saved = await analysis_repo.save_analysis(
             second,
             make_analysis(
                 contract_id,
@@ -243,7 +233,7 @@ class MongoLeaseIntegrationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(saved["summary"]["overview"], "second run summary")
         self.assertEqual(saved["last_run"]["run_id"], second.run_id)
 
-    async def test_unique_contract_id_index_and_duplicate_key_errors(self):
+    async def test_unique_contract_id_and_owner_sha256_indexes(self):
         indexes = await self.analysis.index_information()
         unique_indexes = [
             info
@@ -257,26 +247,15 @@ class MongoLeaseIntegrationTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(DuplicateKeyError):
             await self.analysis.insert_one({"contract_id": contract_id})
 
-        concurrent_id = str(ObjectId())
+        # Partial unique index on contracts(owner_id, sha256) blocks duplicates for same owner
+        # while allowing different owners to upload identical content.
+        digest = "b" * 64
+        await self.contracts.insert_one({"owner_id": "owner-a", "sha256": digest})
+        await self.contracts.insert_one({"owner_id": "owner-b", "sha256": digest})
+        with self.assertRaises(DuplicateKeyError):
+            await self.contracts.insert_one({"owner_id": "owner-a", "sha256": digest})
 
-        async def insert_duplicate():
-            try:
-                await self.analysis.insert_one({"contract_id": concurrent_id})
-            except DuplicateKeyError as exc:
-                return exc
-            return "inserted"
-
-        results = await asyncio.gather(insert_duplicate(), insert_duplicate())
-        self.assertEqual(results.count("inserted"), 1)
-        self.assertEqual(
-            sum(isinstance(result, DuplicateKeyError) for result in results), 1
-        )
-        self.assertEqual(
-            await self.analysis.count_documents({"contract_id": concurrent_id}),
-            1,
-        )
-
-    async def test_recovery_keeps_valid_active_lease_and_repairs_mirror(self):
+    async def test_recovery_keeps_valid_active_lease(self):
         oid = await self._insert_contract()
         contract_id = str(oid)
         await self.analysis.update_one(
@@ -297,18 +276,7 @@ class MongoLeaseIntegrationTests(unittest.IsolatedAsyncioTestCase):
         )
         await self.contracts.update_one(
             {"_id": oid},
-            [
-                {
-                    "$set": {
-                        "status": "in_progress",
-                        "analysis_run_id": "active-run",
-                        "analysis_fence": 4,
-                        "analysis_lease_expires_at": {
-                            "$subtract": ["$$NOW", 1000]
-                        },
-                    }
-                }
-            ],
+            {"$set": {"status": "in_progress"}},
         )
 
         report = await recover_stale_analysis_locks(self.contracts, self.analysis)
@@ -322,9 +290,6 @@ class MongoLeaseIntegrationTests(unittest.IsolatedAsyncioTestCase):
 
         stored_contract = await self.contracts.find_one({"_id": oid})
         self.assertEqual(stored_contract["status"], "in_progress")
-        self.assertEqual(stored_contract["analysis_run_id"], "active-run")
-        self.assertEqual(stored_contract["analysis_fence"], 4)
-        self.assertIn("analysis_lease_expires_at", stored_contract)
 
     async def test_recovery_invalidates_expired_run_and_preserves_fence(self):
         oid = await self._insert_contract()
@@ -347,18 +312,7 @@ class MongoLeaseIntegrationTests(unittest.IsolatedAsyncioTestCase):
         )
         await self.contracts.update_one(
             {"_id": oid},
-            [
-                {
-                    "$set": {
-                        "status": "in_progress",
-                        "analysis_run_id": "expired-run",
-                        "analysis_fence": 7,
-                        "analysis_lease_expires_at": {
-                            "$subtract": ["$$NOW", 60000]
-                        },
-                    }
-                }
-            ],
+            {"$set": {"status": "in_progress"}},
         )
 
         report = await recover_stale_analysis_locks(self.contracts, self.analysis)
@@ -371,23 +325,21 @@ class MongoLeaseIntegrationTests(unittest.IsolatedAsyncioTestCase):
 
         stored_contract = await self.contracts.find_one({"_id": oid})
         self.assertEqual(stored_contract["status"], "failed")
-        self.assertNotIn("analysis_run_id", stored_contract)
-        self.assertNotIn("analysis_lease_expires_at", stored_contract)
 
-        stale_lease = analysis_routes.AnalysisLease(
+        stale_lease = AnalysisLease(
             oid=oid,
             contract_id=contract_id,
             run_id="expired-run",
             fence=7,
         )
-        with self.assertRaises(analysis_routes.AnalysisLeaseLost):
-            await analysis_routes._save_analysis(
+        with self.assertRaises(AnalysisLeaseLost):
+            await analysis_repo.save_analysis(
                 stale_lease,
                 make_analysis(contract_id, "stale result"),
                 [AnalysisType.RISKS],
             )
 
-        new_lease = await analysis_routes._claim_analysis_lock(contract_id)
+        new_lease = await analysis_repo.claim_lease(oid)
         self.assertGreater(new_lease.fence, 7)
 
     async def test_async_mongo_client_cursor_and_shutdown(self):

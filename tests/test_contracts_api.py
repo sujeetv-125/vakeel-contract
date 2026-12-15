@@ -12,6 +12,7 @@ from starlette.datastructures import UploadFile
 from app import database
 from app.models import ContractListResponse, ContractPublic, ContractUploadResponse
 from app.routes import contracts as contracts_routes
+from app.service import contracts_service
 from tests.fakes import FakeCollection
 
 
@@ -25,9 +26,6 @@ INTERNAL_DOCUMENT = {
     "text_content": "FULL PRIVATE CONTRACT TEXT",
     "status": "uploaded",
     "created_at": datetime(2026, 1, 2, tzinfo=timezone.utc),
-    "analysis_run_id": "run-secret",
-    "analysis_started_at": datetime(2026, 1, 2, tzinfo=timezone.utc),
-    "analysis_lease_expires_at": datetime(2026, 1, 3, tzinfo=timezone.utc),
 }
 
 
@@ -39,12 +37,11 @@ class ContractResponseTests(unittest.IsolatedAsyncioTestCase):
             result = await contracts_routes.get_contract(str(INTERNAL_DOCUMENT["_id"]))
 
         self.assertIsInstance(result, ContractPublic)
-        payload = result.model_dump(by_alias=True)
+        payload = result.model_dump()
         self.assertEqual(
             set(payload),
             {
                 "id",
-                "_id",
                 "filename",
                 "size_bytes",
                 "sha256",
@@ -52,13 +49,11 @@ class ContractResponseTests(unittest.IsolatedAsyncioTestCase):
                 "status",
             },
         )
-        self.assertEqual(payload["_id"], payload["id"])
         serialized = str(payload)
         for private_value in (
             "FULL PRIVATE CONTRACT TEXT",
             "/tmp/private/agreement.pdf",
             "internal-name.pdf",
-            "run-secret",
         ):
             self.assertNotIn(private_value, serialized)
 
@@ -112,9 +107,9 @@ class ContractUploadTests(unittest.IsolatedAsyncioTestCase):
 
         with tempfile.TemporaryDirectory() as temp_directory:
             with (
-                patch.object(contracts_routes, "UPLOAD_DIR", Path(temp_directory)),
+                patch.object(contracts_service, "UPLOAD_DIR", Path(temp_directory)),
                 patch.object(
-                    contracts_routes,
+                    contracts_service,
                     "extract_text",
                     return_value="Extracted contract text",
                 ),

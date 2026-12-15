@@ -1,0 +1,72 @@
+{
+  "dataset": "vakeel-cuad-aligned-sample",
+  "version": "1.0.0",
+  "notes": "Synthetic CUAD-aligned benchmark contracts covering present and absent ClauseType labels.",
+  "contracts": [
+    {
+      "id": "msa-india-01",
+      "title": "Indian Master Services Agreement",
+      "expected_clause_types": [
+        "payment",
+        "termination",
+        "confidentiality",
+        "governing_law_jurisdiction"
+      ],
+      "text": "MASTER SERVICES AGREEMENT\n\nThis Master Services Agreement is entered into on 15 January 2026 between Acme Technologies Pvt. Ltd. (the \"Client\") and Beta Digital Solutions LLP (the \"Vendor\") in Bengaluru, India.\n\n1. Payment Terms\nThe Client shall pay INR 5,00,000 within 30 days of invoice receipt. Applicable GST shall be charged extra on each invoice.\n\n2. Termination\nThe Client may terminate this Agreement at any time at its sole discretion without cause or notice. Upon termination, the Vendor shall return all materials.\n\n3. Confidentiality\nEach party shall keep Confidential Information confidential and shall not disclose it to any third party.\n\n4. Governing Law and Arbitration\nThis Agreement shall be governed by the laws of India. Any disputes shall be resolved by arbitration under the Arbitration and Conciliation Act, 1996.\n"
+    },
+    {
+      "id": "mutual-nda-02",
+      "title": "Mutual Non-Disclosure Agreement",
+      "expected_clause_types": [
+        "confidentiality",
+        "termination",
+        "governing_law_jurisdiction"
+      ],
+      "text": "MUTUAL NON-DISCLOSURE AGREEMENT\n\nThis Non-Disclosure Agreement is made on March 1, 2026 between Northstar Labs Inc. (the \"Disclosing Party\") and Horizon Analytics LLC (the \"Receiving Party\").\n\n1. Confidentiality Obligations\nThe Receiving Party shall maintain confidentiality and shall not disclose Confidential Information to any third party without prior written consent.\n\n2. Term and Termination\nEither party may terminate this Agreement upon 30 days prior written notice to the other party. Obligations regarding Confidential Information survive for three years.\n\n3. Governing Law\nThis Agreement is governed by the laws of the State of Delaware, and the parties submit to the exclusive jurisdiction of the courts located in Wilmington, Delaware.\n"
+    },
+    {
+      "id": "saas-sub-03",
+      "title": "Enterprise SaaS Subscription Agreement",
+      "expected_clause_types": [
+        "payment",
+        "termination",
+        "confidentiality",
+        "liability_indemnification",
+        "force_majeure",
+        "governing_law_jurisdiction"
+      ],
+      "text": "SAAS SUBSCRIPTION AGREEMENT\n\nThis SaaS Subscription Agreement is entered into on 2026-04-10 between CloudForge Systems Ltd. (the \"Vendor\") and Apex Retail Corp. (the \"Customer\").\n\n1. Subscription Fees\nCustomer shall pay USD 48,000 annually. All invoices are payable within 30 days (Net 30). Late payment interest accrues at 1.5% per month.\n\n2. Termination for Cause or Convenience\nEither party may terminate this Agreement for cause upon material breach uncured for 30 days, or with 60 days written notice before renewal.\n\n3. Confidentiality\nEach party agrees to protect the other party's Confidential Information using at least reasonable care.\n\n4. Limitation of Liability and Indemnification\nExcept for IP indemnity, neither party's aggregate liability shall exceed the fees paid in the preceding twelve months, and neither party is liable for indirect or consequential damages. Vendor shall indemnify Customer against third-party intellectual property claims.\n\n5. Force Majeure\nNeither party shall be liable for delays caused by force majeure events beyond its reasonable control, including natural disasters, war, or pandemics.\n\n6. Governing Law and Jurisdiction\nThis Agreement shall be governed by the laws of England and Wales, and disputes are subject to the exclusive jurisdiction of the courts of London.\n"
+    },
+    {
+      "id": "consulting-04",
+      "title": "Short-Form Consulting Agreement",
+      "expected_clause_types": [
+        "payment",
+        "liability_indemnification"
+      ],
+      "text": "CONSULTING AGREEMENT\n\nThis Consulting Agreement dated May 5, 2026 is between Meridian Ventures (the \"Client\") and Priya Nair Consulting (the \"Consultant\").\n\n1. Scope of Services\nConsultant will deliver an architecture review report and roadmap workshops over six weeks.\n\n2. Compensation\nClient shall pay Consultant fees of USD 12,000 payable upon milestone invoice within 15 days.\n\n3. Limitation of Liability\nConsultant's total liability under this Agreement is capped at the fees actually paid by Client, and Consultant disclaims all incidental and consequential damages.\n"
+    },
+    {
+      "id": "supply-05",
+      "title": "Hardware Supply Agreement (Subtle Phrasing)",
+      "expected_clause_types": [
+        "payment",
+        "force_majeure",
+        "liability_indemnification",
+        "governing_law_jurisdiction"
+      ],
+      "text": "HARDWARE SUPPLY AGREEMENT\n\nThis Agreement is made on June 12, 2026 between Kaveri Components Pvt. Ltd. and Deccan Robotics Pvt. Ltd. in Pune, India.\n\n1. Pricing and Remittance\nBuyer agrees to settle supplier billings in the sum of Rs. 8,50,000 plus applicable GST within forty-five days of shipment.\n\n2. Indemnities\nSupplier will indemnify and hold harmless Buyer from all claims, losses, and damages arising from defective components.\n\n3. Excused Performance\nDelivery schedules are suspended during strikes, floods, or other acts of God beyond the reasonable control of either party.\n\n4. Forum\nAll controversies arising hereunder shall be resolved by arbitration at Mumbai in accordance with the Arbitration and Conciliation Act, 1996.\n"
+    },
+    {
+      "id": "employment-in-06",
+      "title": "Indian Employment Agreement",
+      "expected_clause_types": [
+        "payment",
+        "termination",
+        "confidentiality",
+        "governing_law_jurisdiction"
+      ],
+      "text": "EMPLOYMENT AGREEMENT\n\nThis Employment Agreement is entered into on July 1, 2026 between Indus FinTech Pvt. Ltd. (the \"Company\") and Rohan Verma (the \"Employee\") in Mumbai, India.\n\n1. Compensation\nThe Company shall pay the Employee an annual salary of INR 18,00,000 paid monthly subject to applicable TDS deductions.\n\n2. Termination and Notice\nEither party may terminate this Agreement by providing 60 days prior written notice. Upon termination, Employee shall return all Company laptops and access credentials.\n\n3. Non-Disclosure\nEmployee shall maintain confidentiality regarding all proprietary source code and customer lists and shall not disclose Confidential Information to any person.\n\n4. Post-Termination Restraint\nEmployee agrees not to compete in any competing business for 12 months after termination.\n\n5. Applicable Law\nThis Agreement is governed by the laws of India and the courts at Mumbai shall have exclusive jurisdiction.\n"
+    }
+  ]
+}

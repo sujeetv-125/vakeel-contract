@@ -1,15 +1,17 @@
 from datetime import datetime
 from typing import Any, Literal, Optional
 
-from pydantic import BaseModel, ConfigDict, Field, ValidationError
+from pydantic import BaseModel, Field, ValidationError
 
 from app.service.schemas import (
     AnalysisStatus,
     AnalysisType,
     ClauseExtraction,
     ContractSummary,
+    EngineName,
     GeneralAnalysis,
     RiskAssessment,
+    SectionMeta,
     UsageStats,
 )
 
@@ -18,22 +20,9 @@ ContractStatus = Literal["uploaded", "in_progress", "processed", "failed"]
 
 
 class ContractPublic(BaseModel):
-    """Allowlisted contract fields that are safe to return to API clients.
-
-    ``_id`` is kept as a read-only compatibility alias for the previous public
-    response shape. Absolute paths, extracted text, internal storage names and
-    analysis lock fields are deliberately not part of this model.
-    """
-
-    model_config = ConfigDict(populate_by_name=True)
+    """Allowlisted contract fields that are safe to return to API clients."""
 
     id: str = Field(description="The unique identifier of the contract")
-    mongo_id: Optional[str] = Field(
-        default=None,
-        alias="_id",
-        serialization_alias="_id",
-        description="Legacy MongoDB _id alias, identical to id",
-    )
     filename: str = Field(description="The original uploaded filename")
     size_bytes: Optional[int] = Field(
         default=None,
@@ -76,14 +65,12 @@ class ContractUploadResponse(BaseModel):
 
 
 class AnalysisRunPublic(BaseModel):
-    """Latest analysis run information that is safe to expose.
-
-    Internal run identifiers, fencing tokens and lease timestamps are kept in
-    MongoDB but are intentionally absent from this model.
-    """
+    """Latest analysis run information that is safe to expose."""
 
     requested_sections: list[AnalysisType] = Field(default_factory=list)
     status: Optional[AnalysisStatus] = None
+    engine: Optional[str] = None
+    engine_version: Optional[str] = None
     model: Optional[str] = None
     analyzed_at: Optional[datetime] = None
     duration_seconds: Optional[float] = Field(default=None, ge=0)
@@ -97,6 +84,8 @@ class AnalysisPublic(BaseModel):
 
     contract_id: str
     status: Optional[AnalysisStatus] = None
+    engine: Optional[str] = None
+    engine_version: Optional[str] = None
     model: Optional[str] = None
     analyzed_at: Optional[datetime] = None
     duration_seconds: Optional[float] = Field(default=None, ge=0)
@@ -111,6 +100,7 @@ class AnalysisPublic(BaseModel):
     warnings: list[str] = Field(default_factory=list)
     usage: Optional[UsageStats] = None
     section_updated_at: dict[str, datetime] = Field(default_factory=dict)
+    section_meta: dict[str, SectionMeta] = Field(default_factory=dict)
     last_run: Optional[AnalysisRunPublic] = None
 
     @staticmethod
@@ -124,18 +114,30 @@ class AnalysisPublic(BaseModel):
         }
 
     @classmethod
-    def _section(cls, model_type, value):
+    def _section(cls, model_type: type[BaseModel], value: Any) -> Any:
         if not isinstance(value, dict):
             return None
         try:
             return model_type.model_validate(value)
         except ValidationError:
-            # Legacy analysis documents may contain an older section shape.
-            # Do not fail the whole response because one section is invalid.
             return None
 
+    @staticmethod
+    def _section_meta(value: Any) -> dict[str, SectionMeta]:
+        if not isinstance(value, dict):
+            return {}
+        parsed: dict[str, SectionMeta] = {}
+        for key, meta in value.items():
+            if not isinstance(key, str) or not isinstance(meta, dict):
+                continue
+            try:
+                parsed[key] = SectionMeta.model_validate(meta)
+            except ValidationError:
+                continue
+        return parsed
+
     @classmethod
-    def from_document(cls, document: dict) -> "AnalysisPublic":
+    def from_document(cls, document: dict[str, Any]) -> "AnalysisPublic":
         last_run_value = document.get("last_run")
         last_run = None
 
@@ -149,16 +151,17 @@ class AnalysisPublic(BaseModel):
             key in document
             for key in ("status", "model", "analyzed_at", "duration_seconds", "usage")
         ):
-            # Compatibility for analysis documents written before last_run was
-            # introduced.
             last_run = AnalysisRunPublic(
                 requested_sections=document.get("requested_sections") or [],
                 status=document.get("status"),
+                engine=document.get("engine"),
+                engine_version=document.get("engine_version"),
                 model=document.get("model"),
                 analyzed_at=document.get("analyzed_at"),
                 duration_seconds=document.get("duration_seconds"),
                 errors=cls._errors(document.get("errors")),
                 usage=document.get("usage") or UsageStats(),
+                prompt_version=document.get("prompt_version"),
             )
 
         usage = document.get("usage")
@@ -172,6 +175,8 @@ class AnalysisPublic(BaseModel):
         return cls(
             contract_id=str(document.get("contract_id") or ""),
             status=document.get("status"),
+            engine=document.get("engine"),
+            engine_version=document.get("engine_version"),
             model=document.get("model"),
             analyzed_at=document.get("analyzed_at"),
             duration_seconds=document.get("duration_seconds"),
@@ -183,6 +188,7 @@ class AnalysisPublic(BaseModel):
             warnings=[str(item) for item in (document.get("warnings") or [])],
             usage=usage,
             section_updated_at=section_updated_at,
+            section_meta=cls._section_meta(document.get("section_meta")),
             last_run=last_run,
         )
 
@@ -210,7 +216,7 @@ class AnalysisStatusPublic(BaseModel):
     def from_document(
         cls,
         contract_id: str,
-        document: dict | None,
+        document: dict[str, Any] | None,
         *,
         in_progress: bool,
     ) -> "AnalysisStatusPublic":
@@ -261,6 +267,10 @@ class AnalysisJobRequest(BaseModel):
         default=None,
         max_length=120,
         description='Assess risk for this party, e.g. "the Client".',
+    )
+    engine: Optional[EngineName] = Field(
+        default=None,
+        description="Engine override for this run (rules, gemini, or openai_compat).",
     )
 
 

@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import logging
 from dataclasses import dataclass, field
-from datetime import datetime
 from typing import Any
 
 from bson import ObjectId
@@ -15,8 +14,7 @@ from app.config import get_settings
 
 logger = logging.getLogger(__name__)
 
-# Retained for backwards compatibility; the database name now comes from the
-# MONGODB_DB setting (default "mydb").
+# Retained for backwards compatibility; the database name comes from MONGODB_DB.
 DATABASE_NAME = "mydb"
 
 client: AsyncMongoClient | None = None
@@ -33,6 +31,7 @@ CONTRACTS_OWNER_SHA256_INDEX = "contracts_owner_sha256"
 LEGACY_FILENAME_INDEX_NAME = "filename_1"
 
 LEASE_FIELD = "analysis_lease_expires_at"
+_RESULT_SECTIONS = ("general", "clauses", "risks", "summary")
 
 
 def active_lease_expression(field: str = LEASE_FIELD) -> dict[str, Any]:
@@ -76,18 +75,6 @@ def stale_lease_expression(field: str = LEASE_FIELD) -> dict[str, Any]:
     }
 
 
-def legacy_lease_expression(field: str = LEASE_FIELD) -> dict[str, Any]:
-    """MongoDB expression: absent, null, or non-date lease information."""
-
-    reference = f"${field}"
-    return {
-        "$or": [
-            {"$eq": [{"$ifNull": [reference, None]}, None]},
-            {"$ne": [{"$type": reference}, "date"]},
-        ]
-    }
-
-
 class AnalysisIndexError(RuntimeError):
     """Startup cannot safely continue without an unconditional unique index."""
 
@@ -103,7 +90,6 @@ class IndexReport:
 @dataclass(frozen=True)
 class LockRecoveryReport:
     recovered: int = 0
-    legacy_locks: int = 0
     active_leases: int = 0
 
 
@@ -158,7 +144,6 @@ async def init_db() -> None:
 
     global client, db, contracts_collection, analysis_collection
 
-    # Fail startup on invalid configuration before attempting any connection.
     settings = get_settings()
 
     mongo_client: AsyncMongoClient[dict[str, Any]] = AsyncMongoClient(
@@ -166,7 +151,6 @@ async def init_db() -> None:
         serverSelectionTimeoutMS=5000,
         connectTimeoutMS=5000,
         socketTimeoutMS=30000,
-        # Return timezone-aware (UTC) datetimes so API timestamps carry an offset.
         tz_aware=True,
     )
 
@@ -213,11 +197,10 @@ async def init_db() -> None:
 
     logger.info(
         "MongoDB connected: unique_analysis_index=%s duplicate_contract_ids=%d "
-        "recovered_locks=%d legacy_locks=%d active_leases=%d",
+        "recovered_locks=%d active_leases=%d",
         index_report.unique_analysis_index,
         len(index_report.duplicate_contract_ids),
         recovery_report.recovered,
-        recovery_report.legacy_locks,
         recovery_report.active_leases,
     )
 
@@ -388,12 +371,7 @@ async def normalize_analysis_contract_ids(
     *,
     apply: bool = False,
 ) -> AnalysisContractIdReport:
-    """Normalize only safely unique mixed-case analysis IDs.
-
-    ``apply=False`` is the default so the preflight can be run without writes.
-    Documents in a collision group, or with missing/invalid IDs, are reported
-    and left untouched.  Nothing is ever merged or deleted.
-    """
+    """Normalize only safely unique mixed-case analysis IDs."""
 
     report = await preflight_analysis_contract_ids(analysis)
     if not apply:
@@ -457,12 +435,7 @@ async def ensure_indexes(
     contracts: AsyncCollection,
     analysis: AsyncCollection,
 ) -> IndexReport:
-    """Create required indexes without risking unsafe analysis writes.
-
-    The analysis unique index is mandatory.  Duplicate documents are never
-    deleted or merged automatically; the caller must refuse to start when the
-    report says the index could not be established.
-    """
+    """Create required indexes without risking unsafe analysis writes."""
 
     contract_indexes = await contracts.index_information()
 
@@ -471,6 +444,10 @@ async def ensure_indexes(
         if _is_expected_legacy_filename_index(name, info):
             await _drop_index_if_exists(contracts, name)
             dropped_filename = True
+
+    existing_owner_sha = contract_indexes.get(CONTRACTS_OWNER_SHA256_INDEX)
+    if existing_owner_sha is not None and not existing_owner_sha.get("unique"):
+        await _drop_index_if_exists(contracts, CONTRACTS_OWNER_SHA256_INDEX)
 
     await contracts.create_index(
         [("created_at", DESCENDING)],
@@ -486,6 +463,8 @@ async def ensure_indexes(
     )
     await contracts.create_index(
         [("owner_id", ASCENDING), ("sha256", ASCENDING)],
+        unique=True,
+        partialFilterExpression={"sha256": {"$type": "string"}},
         name=CONTRACTS_OWNER_SHA256_INDEX,
     )
 
@@ -517,8 +496,6 @@ async def ensure_indexes(
             error="duplicate analysis documents",
         )
 
-    # Remove only the known legacy default non-unique index.  Partial, sparse,
-    # unique or otherwise custom contract_id indexes are left for manual review.
     for name, info in analysis_indexes.items():
         if name == "_id_" or name == ANALYSIS_INDEX_NAME:
             continue
@@ -553,8 +530,6 @@ async def ensure_indexes(
             error="duplicate analysis documents appeared during index creation",
         )
     except OperationFailure as exc:
-        # A conflicting custom index may block creation.  Re-check once in case
-        # another process created the required unique index concurrently.
         refreshed = await analysis.index_information()
         if any(
             _is_unconditional_unique_analysis_index(info)
@@ -602,89 +577,21 @@ async def find_active_analysis_lock(
 
 async def recover_stale_analysis_locks(
     contracts: AsyncCollection,
-    analysis: AsyncCollection | None = None,
-    *,
-    now: datetime | None = None,
+    analysis: AsyncCollection,
 ) -> LockRecoveryReport:
-    """Recover expired leases without clearing a valid active lease.
+    """Recover expired leases in ``analysis`` (single source of truth) and repair ``contracts.status``.
 
-    When the analysis collection is supplied, ownership is recovered from the
-    authoritative analysis document first and the contract status mirror is
-    only cleared when no active analysis lease remains.  The fence is preserved
-    (never reset) so an old run cannot write or release after recovery.
-
-    Lease validity is always evaluated by MongoDB with ``$$NOW``.  ``now`` is
-    accepted for backwards compatibility with older callers but is ignored.
+    The fencing counter in ``analysis`` is preserved so any stalled process from
+    an older run cannot write or release after recovery.
     """
 
     recovered = 0
 
-    if analysis is None:
-        # Backward-compatible legacy-only recovery used by older tooling/tests.
-        expired_cursor = contracts.find(
-            {
-                "status": "in_progress",
-                "$expr": expired_lease_expression(),
-            },
-            {"_id": 1, "analysis_run_id": 1},
-        )
-        async for document in expired_cursor:
-            result = await contracts.update_one(
-                {
-                    "_id": document["_id"],
-                    "analysis_run_id": document.get("analysis_run_id"),
-                    "$expr": expired_lease_expression(),
-                },
-                {
-                    "$set": {"status": "failed"},
-                    "$unset": {
-                        "analysis_run_id": "",
-                        "analysis_started_at": "",
-                        "analysis_lease_expires_at": "",
-                    },
-                },
-            )
-            recovered += result.modified_count
-
-        legacy_filter = {
-            "status": "in_progress",
-            "$expr": legacy_lease_expression(),
-        }
-        legacy_locks = await contracts.count_documents(legacy_filter)
-        if legacy_locks:
-            cursor = contracts.find(legacy_filter, {"_id": 1})
-            legacy_documents = await cursor.to_list(length=50)
-            legacy_ids = [str(document["_id"]) for document in legacy_documents]
-            logger.warning(
-                "%d contract(s) have legacy in_progress locks without lease "
-                "information: %s. They were left untouched because staleness "
-                "cannot be proven automatically; verify them manually and clear "
-                "their analysis_run_id/analysis_started_at/"
-                "analysis_lease_expires_at fields (or set status appropriately) "
-                "if no analysis is running.",
-                legacy_locks,
-                ", ".join(legacy_ids[:50]),
-            )
-        active_leases = await contracts.count_documents(
-            {
-                "status": "in_progress",
-                "$expr": active_lease_expression(),
-            }
-        )
-        if recovered:
-            logger.info("Recovered %d expired analysis lease(s).", recovered)
-        return LockRecoveryReport(
-            recovered=recovered,
-            legacy_locks=legacy_locks,
-            active_leases=active_leases,
-        )
-
-    stale_filter = {
-        "analysis_run_id": {"$exists": True},
-        "$expr": stale_lease_expression(),
-    }
     stale_cursor = analysis.find(
-        stale_filter,
+        {
+            "analysis_run_id": {"$exists": True},
+            "$expr": stale_lease_expression(),
+        },
         {
             "_id": 1,
             "contract_id": 1,
@@ -693,13 +600,11 @@ async def recover_stale_analysis_locks(
         },
     )
     async for document in stale_cursor:
-        run_id = document.get("analysis_run_id")
-        fence = document.get("analysis_fence")
         result = await analysis.update_one(
             {
                 "_id": document["_id"],
-                "analysis_run_id": run_id,
-                "analysis_fence": fence,
+                "analysis_run_id": document.get("analysis_run_id"),
+                "analysis_fence": document.get("analysis_fence"),
                 "$expr": stale_lease_expression(),
             },
             {
@@ -712,21 +617,9 @@ async def recover_stale_analysis_locks(
         )
         recovered += result.modified_count
 
-    legacy_locks = 0
     contract_cursor = contracts.find(
-        {
-            "$or": [
-                {"status": "in_progress"},
-                {"analysis_lease_expires_at": {"$exists": True}},
-            ]
-        },
-        {
-            "_id": 1,
-            "status": 1,
-            "analysis_run_id": 1,
-            "analysis_fence": 1,
-            "analysis_lease_expires_at": 1,
-        },
+        {"status": "in_progress"},
+        {"_id": 1},
     )
     async for document in contract_cursor:
         oid = document["_id"]
@@ -734,60 +627,22 @@ async def recover_stale_analysis_locks(
 
         active = await find_active_analysis_lock(analysis, canonical_id)
         if active is not None:
-            # Repair a missing/incomplete contract mirror from the authoritative
-            # analysis lease without clearing anything.
-            await contracts.update_one(
-                {"_id": oid},
-                {
-                    "$set": {
-                        "status": "in_progress",
-                        "analysis_run_id": active.get("analysis_run_id"),
-                        "analysis_fence": active.get("analysis_fence"),
-                        "analysis_started_at": active.get("analysis_started_at"),
-                        "analysis_lease_expires_at": active.get(
-                            "analysis_lease_expires_at"
-                        ),
-                    }
-                },
-            )
             continue
 
+        existing = await analysis.find_one(
+            {"contract_id": canonical_id},
+            {section: 1 for section in _RESULT_SECTIONS},
+        )
+        had_results = bool(
+            existing
+            and any(isinstance(existing.get(section), dict) for section in _RESULT_SECTIONS)
+        )
+        next_status = "processed" if had_results else "failed"
         result = await contracts.update_one(
-            {
-                "_id": oid,
-                "$expr": expired_lease_expression(),
-            },
-            {
-                "$set": {"status": "failed"},
-                "$unset": {
-                    "analysis_run_id": "",
-                    "analysis_fence": "",
-                    "analysis_started_at": "",
-                    "analysis_lease_expires_at": "",
-                },
-            },
+            {"_id": oid, "status": "in_progress"},
+            {"$set": {"status": next_status}},
         )
         recovered += result.modified_count
-
-        if document.get("status") == "in_progress":
-            legacy = await contracts.find_one(
-                {
-                    "_id": oid,
-                    "status": "in_progress",
-                    "$expr": legacy_lease_expression(),
-                },
-                {"_id": 1},
-            )
-            if legacy is not None:
-                legacy_locks += 1
-
-    if legacy_locks:
-        logger.warning(
-            "%d contract(s) have legacy in_progress locks without lease "
-            "information and no active analysis lease. They require manual "
-            "recovery.",
-            legacy_locks,
-        )
 
     active_leases = await analysis.count_documents(
         {
@@ -801,6 +656,5 @@ async def recover_stale_analysis_locks(
 
     return LockRecoveryReport(
         recovered=recovered,
-        legacy_locks=legacy_locks,
         active_leases=active_leases,
     )

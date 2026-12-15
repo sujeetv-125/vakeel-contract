@@ -1,23 +1,27 @@
 import asyncio
 
+from bson import ObjectId
 import pytest
 
-from app.routes import analysis as analysis_routes
-from app.service.gemini_analyze import ContractAnalysisError, InvalidContractInput
+from app.repository import analysis as analysis_repo
+from app.service import analysis_service
+from app.service.errors import ContractAnalysisError, InvalidContractInput
+from app.service.schemas import AnalysisType
 from tests.conftest import add_contract
+from tests.fakes import fake_registry
 from tests.test_analysis_integrity import make_analysis, risk_result
 
 
 async def drain():
     """Wait for every background analysis to finish."""
-    tasks = list(analysis_routes._background_tasks)
+    tasks = list(analysis_service._background_tasks)
     if tasks:
         await asyncio.gather(*tasks, return_exceptions=True)
 
 
 @pytest.fixture
 def gate(monkeypatch):
-    """Replace Gemini with a fake that blocks until the test opens the gate."""
+    """Replace analysis execution with a fake that blocks until opened."""
 
     class Gate:
         def __init__(self):
@@ -26,14 +30,21 @@ def gate(monkeypatch):
             self.error: BaseException | None = None
 
         async def fake(self, contract_id, text, requested, perspective=None, **kwargs):
-            self.calls.append({"contract_id": contract_id, "requested": list(requested), "perspective": perspective})
+            self.calls.append(
+                {
+                    "contract_id": contract_id,
+                    "requested": list(requested),
+                    "perspective": perspective,
+                    "engine": kwargs.get("engine"),
+                }
+            )
             await self.event.wait()
             if self.error is not None:
                 raise self.error
             return make_analysis(contract_id, risks=risk_result(contract_id))
 
     instance = Gate()
-    monkeypatch.setattr(analysis_routes, "analyze_contract", instance.fake)
+    monkeypatch.setattr(analysis_service, "analyze_contract", instance.fake)
     return instance
 
 
@@ -50,15 +61,19 @@ class TestJobLifecycle:
         assert started.json()["requested_sections"] == ["risks"]
         assert started.json()["result_url"] == f"/analysis/{contract_id}"
 
-        # Returned immediately, while the analysis is still running.
         running = (await client.get(f"/analysis/{contract_id}/status")).json()
         assert running["state"] == "in_progress"
         assert db.contracts.documents[0]["status"] == "in_progress"
+        # Contracts document holds status only—no mirrored lease fields.
+        assert "analysis_run_id" not in db.contracts.documents[0]
+        assert "analysis_lease_expires_at" not in db.contracts.documents[0]
 
-        await asyncio.sleep(0)  # let the background task reach Gemini
-        assert gate.calls == [
-            {"contract_id": contract_id, "requested": [analysis_routes.AnalysisType.RISKS], "perspective": "the Client"}
-        ]
+        await asyncio.sleep(0)
+        assert len(gate.calls) == 1
+        assert gate.calls[0]["contract_id"] == contract_id
+        assert gate.calls[0]["requested"] == [AnalysisType.RISKS]
+        assert gate.calls[0]["perspective"] == "the Client"
+        assert gate.calls[0]["engine"].name == "gemini"
 
         gate.event.set()
         await drain()
@@ -101,8 +116,32 @@ class TestJobLifecycle:
         assert (await client.post(f"/analysis/{contract_id}/jobs")).status_code == 400
         assert db.analysis.documents == []
 
+    async def test_unconfigured_engine_returns_422_without_claiming_lease(self, client, db, configure):
+        configure(GEMINI_API_KEY=None, GOOGLE_API_KEY=None, ANALYZER="gemini")
+        contract_id = add_contract(db)
+        response = await client.post(f"/analysis/{contract_id}/jobs")
+        assert response.status_code == 422
+        assert "not configured" in response.json()["detail"]
+        assert db.analysis.documents == []
+
 
 class TestJobFailures:
+    async def test_execute_run_raises_domain_errors_never_http_exception(self, configure, db, gate):
+        contract_id = add_contract(db)
+        lease = await analysis_repo.claim_lease(ObjectId(contract_id))
+        gate.error = ContractAnalysisError("provider down", {"risks": "unavailable"})
+        gate.event.set()
+
+        with pytest.raises(ContractAnalysisError, match="provider down"):
+            await analysis_service.execute_run(
+                lease,
+                "Long enough contract text. " * 4,
+                [AnalysisType.RISKS],
+                None,
+                fake_registry().resolve(),
+            )
+        assert "analysis_run_id" not in db.analysis.documents[0]
+
     async def test_failure_is_recorded_and_visible_in_status(self, client, db, gate):
         contract_id = add_contract(db)
         gate.error = ContractAnalysisError("All 1 analyses failed", {"risks": "The model request timed out."})
@@ -116,7 +155,7 @@ class TestJobFailures:
         assert status["failure"]["message"] == "All 1 analyses failed"
         assert status["failure"]["errors"] == {"risks": "The model request timed out."}
         assert db.contracts.documents[0]["status"] == "failed"
-        assert "analysis_run_id" not in db.analysis.documents[0]  # lease released
+        assert "analysis_run_id" not in db.analysis.documents[0]
 
     async def test_invalid_input_is_recorded(self, client, db, gate):
         contract_id = add_contract(db)
@@ -187,13 +226,38 @@ class TestConcurrencyControl:
         blocked = await client.post(f"/analysis/{second}/jobs")
         assert blocked.status_code == 503
         assert blocked.headers["retry-after"] == "30"
-        assert db.analysis.documents[0]["contract_id"] == first  # no lease was claimed for #2
+        assert db.analysis.documents[0]["contract_id"] == first
         assert len(db.analysis.documents) == 1
         gate.event.set()
         await drain()
 
-        # Capacity is returned once the first job finishes.
         assert (await client.post(f"/analysis/{second}/jobs")).status_code == 202
+        await drain()
+
+    async def test_concurrent_job_requests_cannot_race_past_cap(
+        self, client, db, gate, configure, monkeypatch
+    ):
+        configure(MAX_CONCURRENT_JOBS=1)
+        first = add_contract(db, sha256="1" * 64)
+        second = add_contract(db, sha256="2" * 64)
+
+        original_load = analysis_service.load_contract_text
+
+        async def slow_load(oid, owner_id):
+            await asyncio.sleep(0.02)
+            return await original_load(oid, owner_id)
+
+        monkeypatch.setattr(analysis_service, "load_contract_text", slow_load)
+
+        responses = await asyncio.gather(
+            client.post(f"/analysis/{first}/jobs"),
+            client.post(f"/analysis/{second}/jobs"),
+        )
+        statuses = sorted(response.status_code for response in responses)
+        assert statuses == [202, 503]
+        assert analysis_service._reserved_jobs == 0
+
+        gate.event.set()
         await drain()
 
 
@@ -204,21 +268,20 @@ class TestShutdown:
         await asyncio.sleep(0)
         assert (await client.get(f"/analysis/{contract_id}/status")).json()["state"] == "in_progress"
 
-        await analysis_routes.shutdown_background_jobs(grace_period=0.05)
+        await analysis_service.shutdown_background_jobs(grace_period=0.05)
 
-        assert not analysis_routes._background_tasks
+        assert not analysis_service._background_tasks
         status = (await client.get(f"/analysis/{contract_id}/status")).json()
         assert status["state"] == "failed"
         assert status["failure"]["message"] == "The analysis was interrupted."
         assert "analysis_run_id" not in db.analysis.documents[0]
 
-        # The contract can be analyzed again straight away.
         gate.event.set()
         assert (await client.post(f"/analysis/{contract_id}/jobs")).status_code == 202
         await drain()
 
     async def test_shutdown_with_nothing_running_is_a_noop(self):
-        await analysis_routes.shutdown_background_jobs(grace_period=0.01)
+        await analysis_service.shutdown_background_jobs(grace_period=0.01)
 
 
 class TestSynchronousEndpointStillWorks:
