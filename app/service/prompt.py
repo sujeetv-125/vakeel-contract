@@ -149,7 +149,7 @@ PROMPTS: dict[AnalysisType, str] = {
     AnalysisType.SUMMARY: SUMMARY_PROMPT,
 }
 
-_CONTRACT_TAG = re.compile(r"</?\s*contract\s*>", re.IGNORECASE)
+_CONTRACT_TAG = re.compile(r"<\s*/?\s*contract\s*>", re.IGNORECASE)
 _MAX_PERSPECTIVE_CHARS = 120
 
 

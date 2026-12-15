@@ -1,0 +1,18 @@
+MUTUAL NON-DISCLOSURE AGREEMENT
+
+This Non-Disclosure Agreement is made on March 1, 2026 between Northstar Labs Inc. (the "Disclosing Party") and Horizon Analytics LLC (the "Receiving Party").
+
+1. Confidentiality Obligations
+The Receiving Party shall maintain confidentiality and shall not disclose Confidential Information to any third party without prior written consent.
+
+2. Term and Termination
+The initial term of this Agreement is 2 years. Either party may terminate this Agreement upon 30 days prior written notice to the other party.
+
+3. Limitation of Liability
+Neither party's aggregate liability under this Agreement shall exceed USD 50,000, and neither party shall be liable for indirect or consequential damages.
+
+4. Force Majeure
+Neither party shall be liable for delays caused by force majeure events beyond its reasonable control.
+
+5. Governing Law
+This Agreement is governed by the laws of the State of Delaware, and the parties submit to the exclusive jurisdiction of the courts located in Wilmington, Delaware.

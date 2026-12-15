@@ -1,0 +1,23 @@
+MASTER SERVICES AGREEMENT
+
+This Master Services Agreement is entered into on 15 January 2026 between Acme Technologies Pvt. Ltd. (the "Client") and Beta Digital Solutions LLP (the "Vendor") for software consulting services in Bengaluru, India.
+
+1. Payment Terms
+The Client shall pay INR 5,00,000 within 30 days of invoice receipt. Applicable GST shall be charged extra on each invoice.
+
+2. Termination
+The Client may terminate this Agreement at any time at its sole discretion without cause or notice. Upon termination, the Vendor shall return all materials.
+
+3. Confidentiality
+Each party shall keep Confidential Information confidential and shall not disclose it to any third party. Confidentiality obligations shall survive indefinitely.
+
+4. Non-Compete
+The Vendor agrees to a post-termination non-compete and shall not compete in any similar or competing business for 24 months after termination.
+
+5. Governing Law and Arbitration
+This Agreement shall be governed by the laws of India. Any disputes shall be resolved by a sole arbitrator appointed solely by the Client under the Arbitration and Conciliation Act, 1996.
+
+6. Execution
+IN WITNESS WHEREOF, the parties have executed this Agreement.
+Signature: __________
+Date: [Date]

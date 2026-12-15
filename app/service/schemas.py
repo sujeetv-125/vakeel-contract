@@ -1,23 +1,27 @@
 """
 Pydantic schemas for the contract analysis.
 
-Two groups:
-  * Gemini response schemas (GeneralAnalysis, ClauseExtraction, RiskAssessment, ContractSummary).
-    These are sent to Gemini as the structured-output schema, so they are kept simple:
-    no dict fields, no unions other than Optional.
-  * ContractAnalysis / UsageStats: the final object returned by analyze_contract().
+Three groups:
+  * Public analysis schemas (GeneralAnalysis, ClauseExtraction, RiskAssessment, ContractSummary)
+    including post-hoc provenance metadata such as ``rule_id``, ``char_start``, ``char_end``, and ``page``.
+  * LLM response schemas (LLM_RESPONSE_SCHEMAS): stripped of post-hoc / rules-only metadata so
+    language models never invent rule IDs, offsets, or page numbers.
+  * ContractAnalysis / SectionMeta / UsageStats: the final object returned by analyze_contract().
 """
 
 from datetime import datetime
 from enum import Enum
-from typing import Optional
+from typing import Literal, Optional
 
 from pydantic import BaseModel, Field
 
 
 # --------------------------------------------------------------------------- #
-# Enums
+# Enums & literals
 # --------------------------------------------------------------------------- #
+EngineName = Literal["rules", "gemini", "openai_compat"]
+
+
 class AnalysisType(str, Enum):
     GENERAL = "general"
     CLAUSES = "clauses"
@@ -75,10 +79,24 @@ class ImportantClause(BaseModel):
     why_it_matters: str
 
 
-class RiskNote(BaseModel):
+class LLMRiskNote(BaseModel):
     concern: str
     explanation: str
     clause_reference: Optional[str] = None
+
+
+class RiskNote(LLMRiskNote):
+    rule_id: Optional[str] = None
+
+
+class LLMGeneralAnalysis(BaseModel):
+    contract_type: Optional[str] = None
+    parties: list[Party] = Field(default_factory=list)
+    effective_date: Optional[str] = None
+    key_terms: list[KeyTerm] = Field(default_factory=list)
+    important_clauses: list[ImportantClause] = Field(default_factory=list)
+    potential_risks: list[LLMRiskNote] = Field(default_factory=list)
+    plain_language_summary: str
 
 
 class GeneralAnalysis(BaseModel):
@@ -94,11 +112,23 @@ class GeneralAnalysis(BaseModel):
 # --------------------------------------------------------------------------- #
 # 2. Clause extraction
 # --------------------------------------------------------------------------- #
-class ExtractedClause(BaseModel):
+class LLMExtractedClause(BaseModel):
     clause_type: ClauseType
     clause_number: Optional[str] = None
     clause_text: str = Field(description="Exact wording from the contract, verbatim")
     description: str
+
+
+class ExtractedClause(LLMExtractedClause):
+    rule_id: Optional[str] = None
+    char_start: Optional[int] = Field(default=None, ge=0)
+    char_end: Optional[int] = Field(default=None, ge=0)
+    page: Optional[int] = Field(default=None, ge=1)
+
+
+class LLMClauseExtraction(BaseModel):
+    clauses: list[LLMExtractedClause] = Field(default_factory=list)
+    missing_clause_types: list[ClauseType] = Field(default_factory=list)
 
 
 class ClauseExtraction(BaseModel):
@@ -109,13 +139,23 @@ class ClauseExtraction(BaseModel):
 # --------------------------------------------------------------------------- #
 # 3. Risk assessment
 # --------------------------------------------------------------------------- #
-class Risk(BaseModel):
+class LLMRisk(BaseModel):
     category: RiskCategory
     severity: Severity
     description: str
     clause_number: Optional[str] = None
     explanation: str
     mitigation: str
+
+
+class Risk(LLMRisk):
+    rule_id: Optional[str] = None
+
+
+class LLMRiskAssessment(BaseModel):
+    risks: list[LLMRisk] = Field(default_factory=list)
+    overall_risk_level: Severity
+    overall_rationale: str
 
 
 class RiskAssessment(BaseModel):
@@ -144,7 +184,7 @@ class ContractSummary(BaseModel):
 
 
 # --------------------------------------------------------------------------- #
-# Registry used by gemini_analyze.py
+# Registries used by engines and orchestrator
 # --------------------------------------------------------------------------- #
 RESPONSE_SCHEMAS: dict[AnalysisType, type[BaseModel]] = {
     AnalysisType.GENERAL: GeneralAnalysis,
@@ -153,9 +193,16 @@ RESPONSE_SCHEMAS: dict[AnalysisType, type[BaseModel]] = {
     AnalysisType.SUMMARY: ContractSummary,
 }
 
+LLM_RESPONSE_SCHEMAS: dict[AnalysisType, type[BaseModel]] = {
+    AnalysisType.GENERAL: LLMGeneralAnalysis,
+    AnalysisType.CLAUSES: LLMClauseExtraction,
+    AnalysisType.RISKS: LLMRiskAssessment,
+    AnalysisType.SUMMARY: ContractSummary,
+}
+
 
 # --------------------------------------------------------------------------- #
-# Final result (never sent to Gemini)
+# Final result (never sent to an LLM)
 # --------------------------------------------------------------------------- #
 class UsageStats(BaseModel):
     prompt_tokens: int = 0
@@ -164,8 +211,19 @@ class UsageStats(BaseModel):
     total_tokens: int = 0
 
 
+class SectionMeta(BaseModel):
+    """Per-section provenance so mixed-engine documents stay unambiguous."""
+
+    engine: str
+    model: str
+    version: Optional[str] = None
+    analyzed_at: datetime
+
+
 class ContractAnalysis(BaseModel):
     contract_id: str
+    engine: str = "gemini"
+    engine_version: Optional[str] = None
     model: str
     status: AnalysisStatus
     analyzed_at: datetime
@@ -181,3 +239,4 @@ class ContractAnalysis(BaseModel):
         default=None,
         description="Version of the prompts/schemas that produced this result.",
     )
+    section_meta: dict[str, SectionMeta] = Field(default_factory=dict)

@@ -5,13 +5,23 @@ from __future__ import annotations
 import asyncio
 from copy import deepcopy
 from datetime import datetime, timedelta, timezone
+from types import SimpleNamespace
 from typing import Any
 
 from bson import ObjectId
 from pymongo.errors import DuplicateKeyError
 
+from app.service.engines.registry import EngineRegistry
+
 
 MISSING = object()
+
+
+def fake_registry(name: str = "gemini", version: str = "test") -> EngineRegistry:
+    """Build a minimal EngineRegistry for direct route unit tests."""
+
+    dummy_engine = SimpleNamespace(name=name, version=version)
+    return EngineRegistry(engines={name: dummy_engine}, default_engine=name)  # type: ignore[dict-item]
 
 
 def _normalized(value: Any) -> Any:
@@ -216,6 +226,9 @@ def _matches(document: dict, query: dict, now: datetime) -> bool:
                 elif operand == "$exists":
                     if bool(expected) != (value is not MISSING):
                         return False
+                elif operand == "$type":
+                    if _mongo_type(value) != expected:
+                        return False
                 else:  # pragma: no cover - only the operators above are used
                     raise AssertionError(f"Unsupported test query operator: {operand}")
             continue
@@ -358,12 +371,14 @@ def _check_unique(
     document: dict,
     documents: list[dict],
     *,
+    now: datetime,
     exclude: dict | None = None,
 ) -> None:
     for info in indexes.values():
-        if not info.get("unique"):
+        if not info.get("unique") or info.get("sparse"):
             continue
-        if info.get("partialFilterExpression") or info.get("sparse"):
+        partial = info.get("partialFilterExpression")
+        if partial and not _matches(document, partial, now):
             continue
         paths = _key_paths(info)
         if not paths:
@@ -372,7 +387,12 @@ def _check_unique(
         for other in documents:
             if other is exclude:
                 continue
-            if all(other.get(path, MISSING) == value for path, value in zip(paths, values, strict=True)):
+            if partial and not _matches(other, partial, now):
+                continue
+            if all(
+                other.get(path, MISSING) == value
+                for path, value in zip(paths, values, strict=True)
+            ):
                 raise DuplicateKeyError("duplicate key")
 
 
@@ -395,7 +415,6 @@ class FakeCursor:
         """Sort by one key, or by a list of ``(key, direction)`` pairs like PyMongo."""
 
         pairs = [(key, direction)] if isinstance(key, str) else list(key)
-        # Python's sort is stable, so apply the least significant key first.
         for field_name, field_direction in reversed(pairs):
             self._documents.sort(
                 key=lambda document, name=field_name: (
@@ -481,9 +500,10 @@ class FakeCollection:
 
     async def insert_one(self, document: dict):
         async with self._lock:
+            now = self._now()
             stored = deepcopy(document)
             stored.setdefault("_id", ObjectId())
-            _check_unique(self.indexes, stored, self.documents)
+            _check_unique(self.indexes, stored, self.documents, now=now)
             self.documents.append(stored)
         return FakeInsertResult(stored["_id"])
 
@@ -506,6 +526,7 @@ class FakeCollection:
                             self.indexes,
                             document,
                             self.documents,
+                            now=now,
                             exclude=document,
                         )
                     except DuplicateKeyError:
@@ -530,7 +551,7 @@ class FakeCollection:
                 )
             _apply_update(document, update, now)
             document.setdefault("_id", ObjectId())
-            _check_unique(self.indexes, document, self.documents)
+            _check_unique(self.indexes, document, self.documents, now=now)
             self.documents.append(document)
             return FakeUpdateResult(0, 0, document["_id"])
 
@@ -556,6 +577,7 @@ class FakeCollection:
                             self.indexes,
                             document,
                             self.documents,
+                            now=now,
                             exclude=document,
                         )
                     except DuplicateKeyError:
@@ -577,7 +599,7 @@ class FakeCollection:
                 )
             _apply_update(document, update, now)
             document.setdefault("_id", ObjectId())
-            _check_unique(self.indexes, document, self.documents)
+            _check_unique(self.indexes, document, self.documents, now=now)
             self.documents.append(document)
             return deepcopy(document) if return_document else None
 
@@ -630,9 +652,13 @@ class FakeCollection:
         name = kwargs.get("name") or "_".join(
             f"{key}_{direction}" for key, direction in keys
         )
-        info = {"key": [tuple(part) for part in keys]}
+        info: dict[str, Any] = {"key": [tuple(part) for part in keys]}
         if kwargs.get("unique"):
             info["unique"] = True
+        if "partialFilterExpression" in kwargs:
+            info["partialFilterExpression"] = deepcopy(
+                kwargs["partialFilterExpression"]
+            )
         self.indexes[name] = info
         self.create_index_calls.append((keys, dict(kwargs)))
         return name

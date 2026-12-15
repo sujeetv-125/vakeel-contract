@@ -19,6 +19,7 @@ RUN groupadd --system --gid 10001 app \
 WORKDIR /app
 COPY --from=builder /opt/venv /opt/venv
 COPY app ./app
+COPY rules ./rules
 RUN mkdir -p /app/uploads && chown -R app:app /app/uploads
 
 USER app

@@ -1,0 +1,207 @@
+{
+  "contract_id": "golden-in-msa",
+  "engine": "rules",
+  "model": "rules",
+  "status": "complete",
+  "errors": {},
+  "warnings": [
+    "Keyword-based analysis: no language understanding; verify against the source."
+  ],
+  "general": {
+    "contract_type": "Master Services Agreement",
+    "parties": [
+      {
+        "name": "Acme Technologies Pvt. Ltd.",
+        "role": "Client"
+      },
+      {
+        "name": "Beta Digital Solutions LLP",
+        "role": "Vendor"
+      }
+    ],
+    "effective_date": "15 January 2026",
+    "key_terms": [
+      {
+        "term": "Payment / monetary figure",
+        "details": "INR 5,00,000",
+        "clause_reference": "1"
+      }
+    ],
+    "important_clauses": [
+      {
+        "title": "Payment Terms",
+        "clause_reference": "1",
+        "what_it_does": "Payment obligations, fees, invoicing, taxes, or late-payment terms.",
+        "why_it_matters": "Matched rule clause.payment in this section."
+      },
+      {
+        "title": "Termination",
+        "clause_reference": "2",
+        "what_it_does": "Termination rights, notice periods, cure periods, or post-termination effects.",
+        "why_it_matters": "Matched rule clause.termination in this section."
+      },
+      {
+        "title": "Confidentiality",
+        "clause_reference": "3",
+        "what_it_does": "Confidentiality, non-disclosure obligations, or standard exclusions.",
+        "why_it_matters": "Matched rule clause.confidentiality in this section."
+      },
+      {
+        "title": "Governing Law and Arbitration",
+        "clause_reference": "5",
+        "what_it_does": "Governing law, court jurisdiction, or arbitration/dispute resolution venue.",
+        "why_it_matters": "Matched rule clause.governing_law in this section."
+      }
+    ],
+    "potential_risks": [
+      {
+        "concern": "Allows immediate termination at sole discretion without cause or notice.",
+        "explanation": "Unilateral termination without cause or adequate notice creates sudden operational disruption and stranded investment.",
+        "clause_reference": "2",
+        "rule_id": "risk.unilateral_termination"
+      },
+      {
+        "concern": "Post-termination non-compete restriction may be void under Section 27 of the Indian Contract Act, 1872.",
+        "explanation": "Under Section 27 of the Indian Contract Act, 1872, agreements in restraint of trade are generally void beyond the narrow statutory exception for the sale of goodwill of a business; post-termination non-compete covenants are typically unenforceable in Indian courts.",
+        "clause_reference": "4",
+        "rule_id": "in.risk.post_termination_non_compete"
+      },
+      {
+        "concern": "Unilateral appointment of a sole arbitrator conflicts with Section 12(5) of the Arbitration and Conciliation Act, 1996.",
+        "explanation": "Indian Supreme Court precedent under Section 12(5) and the Seventh Schedule of the Arbitration and Conciliation Act, 1996 invalidates clauses giving one interested party the unilateral right to appoint a sole arbitrator.",
+        "clause_reference": "5",
+        "rule_id": "in.risk.unilateral_arbitrator_appointment"
+      },
+      {
+        "concern": "No limitation-of-liability or indemnification clause was detected.",
+        "explanation": "Without a limitation-of-liability clause, default statutory damages could leave a party exposed to uncapped direct and consequential claims.",
+        "clause_reference": null,
+        "rule_id": "missing.liability_cap"
+      },
+      {
+        "concern": "Confidentiality obligations survive indefinitely or in perpetuity.",
+        "explanation": "Indefinite confidentiality obligations create long-term compliance overhead for non-trade-secret information.",
+        "clause_reference": "3",
+        "rule_id": "risk.perpetual_confidentiality"
+      }
+    ],
+    "plain_language_summary": "Template-generated keyword summary: detected a Master Services Agreement between Acme Technologies Pvt. Ltd. and Beta Digital Solutions LLP effective 15 January 2026. Matched 4 clause segment(s) covering confidentiality, governing_law_jurisdiction, payment, termination, and flagged 5 rule-based risk finding(s). Verify all findings against the full text."
+  },
+  "clauses": {
+    "clauses": [
+      {
+        "clause_type": "payment",
+        "clause_number": "1",
+        "clause_text": "1. Payment Terms\nThe Client shall pay INR 5,00,000 within 30 days of invoice receipt. Applicable GST shall be charged extra on each invoice.",
+        "description": "Payment obligations, fees, invoicing, taxes, or late-payment terms.",
+        "rule_id": "clause.payment",
+        "page": null
+      },
+      {
+        "clause_type": "termination",
+        "clause_number": "2",
+        "clause_text": "2. Termination\nThe Client may terminate this Agreement at any time at its sole discretion without cause or notice. Upon termination, the Vendor shall return all materials.",
+        "description": "Termination rights, notice periods, cure periods, or post-termination effects.",
+        "rule_id": "clause.termination",
+        "page": null
+      },
+      {
+        "clause_type": "confidentiality",
+        "clause_number": "3",
+        "clause_text": "3. Confidentiality\nEach party shall keep Confidential Information confidential and shall not disclose it to any third party. Confidentiality obligations shall survive indefinitely.",
+        "description": "Confidentiality, non-disclosure obligations, or standard exclusions.",
+        "rule_id": "clause.confidentiality",
+        "page": null
+      },
+      {
+        "clause_type": "governing_law_jurisdiction",
+        "clause_number": "5",
+        "clause_text": "5. Governing Law and Arbitration\nThis Agreement shall be governed by the laws of India. Any disputes shall be resolved by a sole arbitrator appointed solely by the Client under the Arbitration and Conciliation Act, 1996.",
+        "description": "Governing law, court jurisdiction, or arbitration/dispute resolution venue.",
+        "rule_id": "clause.governing_law",
+        "page": null
+      }
+    ],
+    "missing_clause_types": [
+      "liability_indemnification",
+      "force_majeure"
+    ]
+  },
+  "risks": {
+    "risks": [
+      {
+        "category": "operational",
+        "severity": "high",
+        "description": "Allows immediate termination at sole discretion without cause or notice.",
+        "clause_number": "2",
+        "explanation": "Unilateral termination without cause or adequate notice creates sudden operational disruption and stranded investment.",
+        "mitigation": "Request a mutual notice period (e.g., 30 days) and payment for work completed or committed costs.",
+        "rule_id": "risk.unilateral_termination"
+      },
+      {
+        "category": "legal",
+        "severity": "high",
+        "description": "Post-termination non-compete restriction may be void under Section 27 of the Indian Contract Act, 1872.",
+        "clause_number": "4",
+        "explanation": "Under Section 27 of the Indian Contract Act, 1872, agreements in restraint of trade are generally void beyond the narrow statutory exception for the sale of goodwill of a business; post-termination non-compete covenants are typically unenforceable in Indian courts.",
+        "mitigation": "Replace post-termination non-competes with narrowly tailored confidentiality, IP protection, and reasonable non-solicitation covenants, and consult Indian counsel.",
+        "rule_id": "in.risk.post_termination_non_compete"
+      },
+      {
+        "category": "legal",
+        "severity": "high",
+        "description": "Unilateral appointment of a sole arbitrator conflicts with Section 12(5) of the Arbitration and Conciliation Act, 1996.",
+        "clause_number": "5",
+        "explanation": "Indian Supreme Court precedent under Section 12(5) and the Seventh Schedule of the Arbitration and Conciliation Act, 1996 invalidates clauses giving one interested party the unilateral right to appoint a sole arbitrator.",
+        "mitigation": "Provide for mutual appointment of a sole arbitrator, a three-member tribunal where each party appoints one arbitrator, or appointment by an independent arbitral institution.",
+        "rule_id": "in.risk.unilateral_arbitrator_appointment"
+      },
+      {
+        "category": "financial",
+        "severity": "high",
+        "description": "No limitation-of-liability or indemnification clause was detected.",
+        "clause_number": null,
+        "explanation": "Without a limitation-of-liability clause, default statutory damages could leave a party exposed to uncapped direct and consequential claims.",
+        "mitigation": "Add a mutual limitation-of-liability clause capping aggregate liability and excluding indirect or consequential damages.",
+        "rule_id": "missing.liability_cap"
+      },
+      {
+        "category": "compliance",
+        "severity": "low",
+        "description": "Confidentiality obligations survive indefinitely or in perpetuity.",
+        "clause_number": "3",
+        "explanation": "Indefinite confidentiality obligations create long-term compliance overhead for non-trade-secret information.",
+        "mitigation": "Limit confidentiality survival to 2-5 years after termination, keeping indefinite survival strictly for statutory trade secrets.",
+        "rule_id": "risk.perpetual_confidentiality"
+      }
+    ],
+    "overall_risk_level": "critical",
+    "overall_rationale": "Rule-based screening (core, in) flagged 5 issue(s): 0 critical, 4 high, 0 medium, 1 low."
+  },
+  "summary": {
+    "overview": "Rule-based overview: Master Services Agreement between Acme Technologies Pvt. Ltd. and Beta Digital Solutions LLP dated 15 January 2026 (7 segmented section(s); 4 clause match(es); 5 risk flag(s)).",
+    "key_terms": [
+      "Payment / monetary figure: INR 5,00,000 (clause 1)"
+    ],
+    "obligations": [
+      {
+        "party": "Client",
+        "obligations": [
+          "pay INR 5,00,000 within 30 days of invoice receipt."
+        ]
+      },
+      {
+        "party": "Vendor",
+        "obligations": [
+          "return all materials.",
+          "a post-termination non-compete and shall not compete in any similar or competing business for 24 months after termination."
+        ]
+      }
+    ],
+    "duration_and_termination": "2. Termination The Client may terminate this Agreement at any time at its sole discretion without cause or notice. Upon termination, the Vendor shall return all materials.",
+    "payment_terms": "1. Payment Terms The Client shall pay INR 5,00,000 within 30 days of invoice receipt. Applicable GST shall be charged extra on each invoice.",
+    "confidentiality": "3. Confidentiality Each party shall keep Confidential Information confidential and shall not disclose it to any third party. Confidentiality obligations shall survive indefinitely.",
+    "governing_law_jurisdiction": "5. Governing Law and Arbitration This Agreement shall be governed by the laws of India. Any disputes shall be resolved by a sole arbitrator appointed solely by the Client under the Arbitration and Conciliation Act, 1996.",
+    "signatures_and_execution": "Execution/signature block detected, but blank signature or date placeholders remain."
+  }
+}
