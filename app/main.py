@@ -1,33 +1,57 @@
+import logging
 from contextlib import asynccontextmanager
 
-from fastapi import FastAPI
+from fastapi import FastAPI, HTTPException
 
-from app.database import close_db, init_db
+from app import __version__
+from app.config import (
+    MAX_FILE_SIZE_BYTES,
+    MAX_JSON_BODY_BYTES,
+    UPLOAD_BODY_OVERHEAD_BYTES,
+    get_settings,
+)
+from app.database import close_db, init_db, ping_db
 from app.logging_config import configure_logging
-from app.middleware import RequestIdMiddleware
+from app.middleware import MaxBodySizeMiddleware, RequestIdMiddleware
 from app.routes.analysis import router as analysis_router
+from app.routes.analysis import shutdown_background_jobs
 from app.routes.contracts import router as contracts_router
 
 
 configure_logging()
+logger = logging.getLogger(__name__)
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    await init_db()      # runs on startup
+    settings = get_settings()                # fails fast on invalid configuration
+    settings.validate_security_configuration()
+    if not settings.auth_enabled:
+        logger.warning(
+            "AUTH_ENABLED=false: the API is running WITHOUT authentication. "
+            "Use this for local experiments only."
+        )
+    await init_db()                          # runs on startup
     try:
         yield
     finally:
-        await close_db()  # runs on shutdown
+        await shutdown_background_jobs()     # let running analyses finish or release leases
+        await close_db()                     # runs on shutdown
 
 
 app = FastAPI(
     title="Vakeel Contract API",
-    description="A simple API for contract management and analysis.",
-    version="1.0.0",
+    description="AI-assisted contract review and analysis API.",
+    version=__version__,
     lifespan=lifespan,
 )
 
+# Middleware added last runs first: request IDs wrap everything, then the size guard.
+app.add_middleware(
+    MaxBodySizeMiddleware,
+    default_limit=MAX_JSON_BODY_BYTES,
+    path_limits={"/contracts/upload": MAX_FILE_SIZE_BYTES + UPLOAD_BODY_OVERHEAD_BYTES},
+)
 app.add_middleware(RequestIdMiddleware)
 
 
@@ -35,9 +59,25 @@ app.add_middleware(RequestIdMiddleware)
 def root():
     return {
         "app_name": "Vakeel Contract API",
-        "version": "1.0.0",
+        "version": __version__,
         "docs": "/docs",
     }
+
+
+@app.get("/health", tags=["operations"])
+def health():
+    """Liveness probe: the process is up. Does not touch the database."""
+
+    return {"status": "ok"}
+
+
+@app.get("/ready", tags=["operations"])
+async def ready():
+    """Readiness probe: the process can reach MongoDB."""
+
+    if not await ping_db():
+        raise HTTPException(status_code=503, detail="Database is not reachable.")
+    return {"status": "ready"}
 
 
 app.include_router(contracts_router)

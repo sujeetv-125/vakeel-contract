@@ -1,5 +1,4 @@
 import asyncio
-from contextlib import suppress
 from datetime import datetime, timedelta, timezone
 import unittest
 from unittest.mock import AsyncMock, patch
@@ -19,20 +18,16 @@ from app.database import (
     normalize_analysis_contract_ids,
     recover_stale_analysis_locks,
 )
-from app.models import ContractPublic
 from app.routes import analysis as analysis_routes
 from app.routes import contracts as contracts_routes
 from app.service.gemini_analyze import ContractAnalysisError
 from app.service.schemas import (
     AnalysisStatus,
     AnalysisType,
-    ClauseExtraction,
     ContractAnalysis,
     ContractSummary,
     GeneralAnalysis,
-    Risk,
     RiskAssessment,
-    RiskCategory,
     Severity,
     UsageStats,
 )
@@ -944,7 +939,13 @@ class PersistenceConsistencyTests(unittest.IsolatedAsyncioTestCase):
                 )
 
         self.assertEqual(raised.exception.status_code, 503)
-        self.assertEqual(self.contracts.documents[0]["status"], "failed")
+        # An earlier valid analysis still exists, so the contract is not "failed";
+        # the failed run is recorded separately for the status endpoint.
+        self.assertEqual(self.contracts.documents[0]["status"], "processed")
+        self.assertEqual(
+            analysis.documents[0]["last_failure"]["message"],
+            "Analysis finished but could not be saved.",
+        )
         self.assertEqual(
             analysis.documents[0]["risks"]["overall_rationale"],
             "old saved result",

@@ -15,6 +15,8 @@ from app.config import get_settings
 
 logger = logging.getLogger(__name__)
 
+# Retained for backwards compatibility; the database name now comes from the
+# MONGODB_DB setting (default "mydb").
 DATABASE_NAME = "mydb"
 
 client: AsyncMongoClient | None = None
@@ -26,12 +28,14 @@ analysis_collection: AsyncCollection | None = None
 ANALYSIS_INDEX_NAME = "analysis_contract_id_unique"
 CONTRACTS_CREATED_AT_INDEX = "contracts_created_at"
 CONTRACTS_SHA256_INDEX = "contracts_sha256"
+CONTRACTS_OWNER_CREATED_AT_INDEX = "contracts_owner_created_at"
+CONTRACTS_OWNER_SHA256_INDEX = "contracts_owner_sha256"
 LEGACY_FILENAME_INDEX_NAME = "filename_1"
 
 LEASE_FIELD = "analysis_lease_expires_at"
 
 
-def _active_lease_expression(field: str = LEASE_FIELD) -> dict[str, Any]:
+def active_lease_expression(field: str = LEASE_FIELD) -> dict[str, Any]:
     """MongoDB expression: a real date lease that has not expired yet."""
 
     reference = f"${field}"
@@ -43,7 +47,7 @@ def _active_lease_expression(field: str = LEASE_FIELD) -> dict[str, Any]:
     }
 
 
-def _expired_lease_expression(field: str = LEASE_FIELD) -> dict[str, Any]:
+def expired_lease_expression(field: str = LEASE_FIELD) -> dict[str, Any]:
     """MongoDB expression: a real date lease whose deadline has passed."""
 
     reference = f"${field}"
@@ -55,7 +59,7 @@ def _expired_lease_expression(field: str = LEASE_FIELD) -> dict[str, Any]:
     }
 
 
-def _stale_lease_expression(field: str = LEASE_FIELD) -> dict[str, Any]:
+def stale_lease_expression(field: str = LEASE_FIELD) -> dict[str, Any]:
     """MongoDB expression: missing, null, or expired date lease."""
 
     reference = f"${field}"
@@ -72,7 +76,7 @@ def _stale_lease_expression(field: str = LEASE_FIELD) -> dict[str, Any]:
     }
 
 
-def _legacy_lease_expression(field: str = LEASE_FIELD) -> dict[str, Any]:
+def legacy_lease_expression(field: str = LEASE_FIELD) -> dict[str, Any]:
     """MongoDB expression: absent, null, or non-date lease information."""
 
     reference = f"${field}"
@@ -131,6 +135,12 @@ class AnalysisContractIdReport:
         return bool(self.collisions or self.missing_or_invalid)
 
 
+def lease_deadline_expression(lease_milliseconds: int) -> dict[str, Any]:
+    """MongoDB aggregation expression for ``now + lease duration`` (server time)."""
+
+    return {"$add": ["$$NOW", lease_milliseconds]}
+
+
 def get_contracts_collection() -> AsyncCollection:
     if contracts_collection is None:
         raise RuntimeError("Database is not initialized.")
@@ -151,15 +161,19 @@ async def init_db() -> None:
     # Fail startup on invalid configuration before attempting any connection.
     settings = get_settings()
 
-    mongo_client = AsyncMongoClient(
+    mongo_client: AsyncMongoClient[dict[str, Any]] = AsyncMongoClient(
         settings.mongodb_uri_value,
         serverSelectionTimeoutMS=5000,
+        connectTimeoutMS=5000,
+        socketTimeoutMS=30000,
+        # Return timezone-aware (UTC) datetimes so API timestamps carry an offset.
+        tz_aware=True,
     )
 
     try:
         await mongo_client.admin.command("ping")
 
-        database = mongo_client[DATABASE_NAME]
+        database = mongo_client[settings.mongodb_database]
         contracts = database["contracts"]
         analysis = database["analysis"]
 
@@ -206,6 +220,18 @@ async def init_db() -> None:
         recovery_report.legacy_locks,
         recovery_report.active_leases,
     )
+
+
+async def ping_db() -> bool:
+    """Return True when MongoDB answers a ping (used by the readiness probe)."""
+
+    if client is None:
+        return False
+    try:
+        await client.admin.command("ping")
+    except PyMongoError:
+        return False
+    return True
 
 
 async def close_db() -> None:
@@ -274,7 +300,7 @@ async def _find_duplicate_contract_ids(
 ) -> list[str]:
     """Return contract_id values that have more than one analysis document."""
 
-    pipeline = [
+    pipeline: list[dict[str, Any]] = [
         {"$group": {"_id": "$contract_id", "count": {"$sum": 1}}},
         {"$match": {"count": {"$gt": 1}}},
         {"$limit": limit},
@@ -454,6 +480,14 @@ async def ensure_indexes(
         [("sha256", ASCENDING)],
         name=CONTRACTS_SHA256_INDEX,
     )
+    await contracts.create_index(
+        [("owner_id", ASCENDING), ("created_at", DESCENDING)],
+        name=CONTRACTS_OWNER_CREATED_AT_INDEX,
+    )
+    await contracts.create_index(
+        [("owner_id", ASCENDING), ("sha256", ASCENDING)],
+        name=CONTRACTS_OWNER_SHA256_INDEX,
+    )
 
     analysis_indexes = await analysis.index_information()
     if any(
@@ -547,14 +581,14 @@ async def ensure_indexes(
     )
 
 
-async def _active_analysis_lock(
+async def find_active_analysis_lock(
     analysis: AsyncCollection,
     contract_id: str,
 ) -> dict[str, Any] | None:
     return await analysis.find_one(
         {
             "contract_id": contract_id,
-            "$expr": _active_lease_expression(),
+            "$expr": active_lease_expression(),
         },
         {
             "_id": 1,
@@ -590,7 +624,7 @@ async def recover_stale_analysis_locks(
         expired_cursor = contracts.find(
             {
                 "status": "in_progress",
-                "$expr": _expired_lease_expression(),
+                "$expr": expired_lease_expression(),
             },
             {"_id": 1, "analysis_run_id": 1},
         )
@@ -599,7 +633,7 @@ async def recover_stale_analysis_locks(
                 {
                     "_id": document["_id"],
                     "analysis_run_id": document.get("analysis_run_id"),
-                    "$expr": _expired_lease_expression(),
+                    "$expr": expired_lease_expression(),
                 },
                 {
                     "$set": {"status": "failed"},
@@ -614,7 +648,7 @@ async def recover_stale_analysis_locks(
 
         legacy_filter = {
             "status": "in_progress",
-            "$expr": _legacy_lease_expression(),
+            "$expr": legacy_lease_expression(),
         }
         legacy_locks = await contracts.count_documents(legacy_filter)
         if legacy_locks:
@@ -634,7 +668,7 @@ async def recover_stale_analysis_locks(
         active_leases = await contracts.count_documents(
             {
                 "status": "in_progress",
-                "$expr": _active_lease_expression(),
+                "$expr": active_lease_expression(),
             }
         )
         if recovered:
@@ -647,7 +681,7 @@ async def recover_stale_analysis_locks(
 
     stale_filter = {
         "analysis_run_id": {"$exists": True},
-        "$expr": _stale_lease_expression(),
+        "$expr": stale_lease_expression(),
     }
     stale_cursor = analysis.find(
         stale_filter,
@@ -666,7 +700,7 @@ async def recover_stale_analysis_locks(
                 "_id": document["_id"],
                 "analysis_run_id": run_id,
                 "analysis_fence": fence,
-                "$expr": _stale_lease_expression(),
+                "$expr": stale_lease_expression(),
             },
             {
                 "$unset": {
@@ -698,7 +732,7 @@ async def recover_stale_analysis_locks(
         oid = document["_id"]
         canonical_id = str(oid)
 
-        active = await _active_analysis_lock(analysis, canonical_id)
+        active = await find_active_analysis_lock(analysis, canonical_id)
         if active is not None:
             # Repair a missing/incomplete contract mirror from the authoritative
             # analysis lease without clearing anything.
@@ -721,7 +755,7 @@ async def recover_stale_analysis_locks(
         result = await contracts.update_one(
             {
                 "_id": oid,
-                "$expr": _expired_lease_expression(),
+                "$expr": expired_lease_expression(),
             },
             {
                 "$set": {"status": "failed"},
@@ -740,7 +774,7 @@ async def recover_stale_analysis_locks(
                 {
                     "_id": oid,
                     "status": "in_progress",
-                    "$expr": _legacy_lease_expression(),
+                    "$expr": legacy_lease_expression(),
                 },
                 {"_id": 1},
             )
@@ -758,7 +792,7 @@ async def recover_stale_analysis_locks(
     active_leases = await analysis.count_documents(
         {
             "analysis_run_id": {"$exists": True},
-            "$expr": _active_lease_expression(),
+            "$expr": active_lease_expression(),
         }
     )
 

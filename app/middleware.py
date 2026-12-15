@@ -2,7 +2,9 @@ import logging
 import uuid
 from contextvars import ContextVar
 
+from fastapi import HTTPException
 from starlette.datastructures import MutableHeaders
+from starlette.responses import JSONResponse
 
 
 REQUEST_ID_HEADER = "X-Request-ID"
@@ -48,3 +50,63 @@ class RequestIdMiddleware:
             await self.app(scope, receive, send_with_request_id)
         finally:
             _request_id.reset(token)
+
+
+class MaxBodySizeMiddleware:
+    """Reject oversized request bodies before the application buffers them.
+
+    Two checks are applied: the declared ``Content-Length`` is rejected up front,
+    and the bytes actually received are counted so a chunked upload (or a client
+    that lies about its length) is stopped as soon as it exceeds the limit.
+    """
+
+    def __init__(
+        self,
+        app,
+        *,
+        default_limit: int,
+        path_limits: dict[str, int] | None = None,
+    ):
+        self.app = app
+        self.default_limit = default_limit
+        self.path_limits = path_limits or {}
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+
+        limit = self.path_limits.get(scope["path"], self.default_limit)
+
+        declared = None
+        for name, value in scope.get("headers", []):
+            if name == b"content-length":
+                try:
+                    declared = int(value)
+                except ValueError:
+                    declared = None
+                break
+
+        if declared is not None and declared > limit:
+            response = JSONResponse(
+                {"detail": f"Request body exceeds {limit} bytes."},
+                status_code=413,
+            )
+            await response(scope, receive, send)
+            return
+
+        received = 0
+
+        async def limited_receive():
+            nonlocal received
+            message = await receive()
+            if message["type"] == "http.request":
+                received += len(message.get("body", b""))
+                if received > limit:
+                    raise HTTPException(
+                        status_code=413,
+                        detail=f"Request body exceeds {limit} bytes.",
+                    )
+            return message
+
+        await self.app(scope, limited_receive, send)

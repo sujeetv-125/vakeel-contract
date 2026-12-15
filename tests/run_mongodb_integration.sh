@@ -10,8 +10,17 @@
 set -euo pipefail
 
 PROJECT_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-PYTHON="$PROJECT_ROOT/venv/bin/python"
-MONGO_IMAGE="${MONGO_IMAGE:-mongo:latest}"
+# Use $PYTHON if set, else the project's .venv (or venv), else python3 from PATH.
+if [ -n "${PYTHON:-}" ]; then
+    :
+elif [ -x "$PROJECT_ROOT/.venv/bin/python" ]; then
+    PYTHON="$PROJECT_ROOT/.venv/bin/python"
+elif [ -x "$PROJECT_ROOT/venv/bin/python" ]; then
+    PYTHON="$PROJECT_ROOT/venv/bin/python"
+else
+    PYTHON="$(command -v python3)"
+fi
+MONGO_IMAGE="${MONGO_IMAGE:-mongo:8.0}"
 NAME="vakeel-mongo-it-$$-$(date +%s)"
 VOLUME="${NAME}-data"
 CONTAINER_STARTED=0
@@ -66,4 +75,4 @@ fi
 
 cd "$PROJECT_ROOT"
 VAKEEL_TEST_MONGODB_URI="mongodb://127.0.0.1:${PORT}" \
-    "$PYTHON" -m unittest tests.test_mongodb_integration -v
+    "$PYTHON" -m pytest tests/test_mongodb_integration.py -v

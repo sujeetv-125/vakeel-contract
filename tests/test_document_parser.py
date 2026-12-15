@@ -20,7 +20,7 @@ class TextExtractionTests(unittest.TestCase):
         return path
 
     def test_utf8_text(self):
-        path = self._write("utf8.txt", "Café contract — naïve".encode("utf-8"))
+        path = self._write("utf8.txt", "Café contract — naïve".encode())
         self.assertEqual(extract_text(path), "Café contract — naïve")
 
     def test_utf8_bom_text(self):

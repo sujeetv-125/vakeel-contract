@@ -1,6 +1,6 @@
 from functools import lru_cache
 from pathlib import Path
-from typing import Optional
+from typing import Literal, Optional
 
 from pydantic import Field, SecretStr, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -17,9 +17,20 @@ ALLOWED_EXTENSIONS = {".pdf", ".txt"}
 MAX_FILE_SIZE_MB = 10
 MAX_FILE_SIZE_BYTES = MAX_FILE_SIZE_MB * 1024 * 1024
 
+# Multipart framing (boundaries, headers) adds a little on top of the file itself.
+UPLOAD_BODY_OVERHEAD_BYTES = 64 * 1024
+# Every other endpoint only receives small JSON bodies.
+MAX_JSON_BODY_BYTES = 1024 * 1024
+
+MIN_API_KEY_LENGTH = 16
+
 UPLOAD_DIR = PROJECT_ROOT / "uploads"
 
 DEFAULT_GEMINI_MODEL = "gemini-3.8-flash"
+
+
+class ConfigurationError(RuntimeError):
+    """The application is configured in a way that is unsafe to start with."""
 
 
 class Settings(BaseSettings):
@@ -47,6 +58,62 @@ class Settings(BaseSettings):
         min_length=1,
         validation_alias="MONGODB_URI",
         description="MongoDB connection URI.",
+    )
+
+    mongodb_database: str = Field(
+        default="mydb",
+        min_length=1,
+        validation_alias="MONGODB_DB",
+        description="MongoDB database name.",
+    )
+
+    # API security
+    auth_enabled: bool = Field(
+        default=True,
+        validation_alias="AUTH_ENABLED",
+        description="Require an X-API-Key header on contract and analysis routes.",
+    )
+    api_keys: Optional[SecretStr] = Field(
+        default=None,
+        validation_alias="API_KEYS",
+        description="Comma-separated list of valid API keys.",
+    )
+    rate_limit_per_minute: int = Field(
+        default=120,
+        ge=0,
+        validation_alias="RATE_LIMIT_PER_MINUTE",
+        description="Requests per minute per client. 0 disables the limit.",
+    )
+    analysis_rate_limit_per_hour: int = Field(
+        default=30,
+        ge=0,
+        validation_alias="ANALYSIS_RATE_LIMIT_PER_HOUR",
+        description="Analysis runs per hour per client. 0 disables the limit.",
+    )
+    max_concurrent_jobs: int = Field(
+        default=8,
+        ge=1,
+        le=256,
+        validation_alias="MAX_CONCURRENT_JOBS",
+        description="Maximum background analysis jobs running in this process.",
+    )
+
+    # Uploads
+    store_original_files: bool = Field(
+        default=False,
+        validation_alias="STORE_ORIGINAL_FILES",
+        description="Keep the uploaded file on disk after text extraction.",
+    )
+    max_pdf_pages: int = Field(
+        default=500,
+        gt=0,
+        validation_alias="MAX_PDF_PAGES",
+    )
+
+    # Logging
+    log_format: Literal["text", "json"] = Field(
+        default="text",
+        validation_alias="LOG_FORMAT",
     )
 
     # Gemini
@@ -145,6 +212,34 @@ class Settings(BaseSettings):
         """Return the MongoDB URI without exposing it in logs or reprs."""
 
         return self.mongodb_uri.get_secret_value().strip()
+
+    @property
+    def api_key_values(self) -> tuple[str, ...]:
+        """Return the configured API keys without blanks or surrounding spaces."""
+
+        if self.api_keys is None:
+            return ()
+        raw = self.api_keys.get_secret_value()
+        return tuple(part.strip() for part in raw.split(",") if part.strip())
+
+    def validate_security_configuration(self) -> None:
+        """Refuse to start an unauthenticated API unless that was explicit."""
+
+        if not self.auth_enabled:
+            return
+        keys = self.api_key_values
+        if not keys:
+            raise ConfigurationError(
+                "AUTH_ENABLED is true but API_KEYS is empty. Set API_KEYS to one or "
+                "more comma-separated secrets (generate one with: python -c "
+                "\"import secrets; print(secrets.token_urlsafe(32))\"), or set "
+                "AUTH_ENABLED=false for local experiments only."
+            )
+        short = [key for key in keys if len(key) < MIN_API_KEY_LENGTH]
+        if short:
+            raise ConfigurationError(
+                f"Every API key must be at least {MIN_API_KEY_LENGTH} characters long."
+            )
 
     @property
     def gemini_api_key_value(self) -> Optional[str]:
