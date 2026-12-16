@@ -1,42 +1,49 @@
-# Local stack: MongoDB (+ the API with `docker compose --profile app up --build`).
-#
-#   docker compose up -d mongodb      # database only; run the API from your virtualenv
-#   docker compose --profile app up --build   # database + API in containers
-#
-# If ./data/db was created by a newer MongoDB major than MONGO_IMAGE, set MONGO_IMAGE
-# to that version (docker exec mongodb mongod --version) instead of downgrading.
-
 services:
   mongodb:
-    image: ${MONGO_IMAGE:-mongo:8.0}
+    image: mongo:8.0
     container_name: mongodb
+    restart: unless-stopped
     ports:
       - "127.0.0.1:27017:27017"
     volumes:
-      - ./data/db:/data/db
-    environment:
-      MONGO_INITDB_ROOT_USERNAME: root
-      MONGO_INITDB_ROOT_PASSWORD: example
+      - mongo_data:/data/db
     healthcheck:
-      test: ["CMD", "mongosh", "--quiet", "--eval", "db.adminCommand('ping').ok"]
-      interval: 10s
+      test: ["CMD", "mongosh", "--quiet", "--eval", "db.runCommand({ ping: 1 }).ok"]
+      interval: 5s
       timeout: 5s
-      retries: 10
-      start_period: 20s
+      retries: 20
+      start_period: 10s
 
   api:
-    profiles: ["app"]
     build: .
+    container_name: vakeel-api
+    restart: unless-stopped
+    depends_on:
+      mongodb:
+        condition: service_healthy
     ports:
-      - "127.0.0.1:8000:8000"
+      - "8000:8000"
     env_file:
       - path: .env
         required: false
     environment:
-      # Inside the compose network MongoDB is reachable by its service name.
-      MONGODB_URI: mongodb://root:example@mongodb:27017/?authSource=admin
-      LOG_FORMAT: json
-    depends_on:
-      mongodb:
-        condition: service_healthy
-    restart: unless-stopped
+      # Override .env's localhost URI so the container reaches the mongodb service.
+      MONGODB_URI: ${DOCKER_MONGODB_URI:-mongodb://mongodb:27017}
+      MONGODB_DB: ${MONGODB_DB:-vakeel_contract}
+      AUTH_ENABLED: ${AUTH_ENABLED:-false}
+      ANALYZER: ${ANALYZER:-auto}
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "python",
+          "-c",
+          "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/ready', timeout=3)",
+        ]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 10s
+
+volumes:
+  mongo_data:
