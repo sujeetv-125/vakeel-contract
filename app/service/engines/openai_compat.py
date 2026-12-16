@@ -292,6 +292,7 @@ class OpenAICompatAnalyzer:
         kind: AnalysisType,
         text: str,
         perspective: str | None,
+        rule_hints : str | None = None ,
     ) -> SectionResult:
         settings = self._settings
         client = self._get_client()
@@ -304,7 +305,7 @@ class OpenAICompatAnalyzer:
             headers["Authorization"] = f"Bearer {api_key}"
 
         system_msg = self._system_instruction_for(llm_schema)
-        user_msg = build_prompt(kind, text, perspective=perspective)
+        user_msg = build_prompt(kind, text, perspective=perspective,rule_hints=rule_hints)
         est_tokens = _estimate_tokens(system_msg) + _estimate_tokens(user_msg)
         use_json_schema = settings.openai_compat_response_format == "json_schema"
         url = f"{self._base_url}/chat/completions"

@@ -28,7 +28,7 @@ UPLOAD_DIR = PROJECT_ROOT / "uploads"
 
 DEFAULT_GEMINI_MODEL = "gemini-3.8-flash"
 
-AnalyzerChoice = Literal["auto", "rules", "gemini", "openai_compat"]
+AnalyzerChoice = Literal["auto", "rules", "gemini", "openai_compat","hybrid"]
 OpenAIResponseFormat = Literal["json_object", "json_schema"]
 
 
@@ -138,7 +138,7 @@ class Settings(BaseSettings):
     analyzer: AnalyzerChoice = Field(
         default="auto",
         validation_alias="ANALYZER",
-        description="Default analysis engine: auto, rules, gemini, or openai_compat.",
+        description="Default analysis engine: auto, rules, gemini, or openai_compat , or hybrid",
     )
     fallback_to_rules: bool = Field(
         default=True,

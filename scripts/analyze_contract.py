@@ -31,7 +31,7 @@ async def _run(argv: list[str]) -> int:
     parser.add_argument("--perspective", help='Assess risk for this party, e.g. "the Client".')
     parser.add_argument(
         "--engine",
-        choices=["rules", "gemini", "openai_compat"],
+        choices=["rules", "gemini", "openai_compat","hybrid"],
         default=None,
         help="Engine override (default: ANALYZER setting).",
     )

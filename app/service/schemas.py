@@ -19,7 +19,7 @@ from pydantic import BaseModel, Field
 # --------------------------------------------------------------------------- #
 # Enums & literals
 # --------------------------------------------------------------------------- #
-EngineName = Literal["rules", "gemini", "openai_compat"]
+EngineName = Literal["rules", "gemini", "openai_compat","hybrid"]
 
 
 class AnalysisType(str, Enum):

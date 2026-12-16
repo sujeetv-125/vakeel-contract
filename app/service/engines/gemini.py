@@ -279,12 +279,13 @@ class GeminiEngine:
         kind: AnalysisType,
         text: str,
         perspective: str | None,
+        rule_hints: str | None = None ,
     ) -> SectionResult:
         settings = self._settings
         client = self._get_client()
         llm_schema = LLM_RESPONSE_SCHEMAS[kind]
         public_schema = RESPONSE_SCHEMAS[kind]
-        contents = build_prompt(kind, text, perspective=perspective)
+        contents = build_prompt(kind, text, perspective=perspective,rule_hints=rule_hints)
         est_tokens = _estimate_tokens(SYSTEM_INSTRUCTION) + _estimate_tokens(contents)
         config = types.GenerateContentConfig(
             system_instruction=SYSTEM_INSTRUCTION,
