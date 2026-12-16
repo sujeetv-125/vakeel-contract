@@ -1,10 +1,13 @@
 import logging
+import time
 import uuid
 from contextvars import ContextVar
 
 from fastapi import HTTPException
 from starlette.datastructures import MutableHeaders
 from starlette.responses import JSONResponse
+
+from app.metrics import metrics_registry
 
 
 REQUEST_ID_HEADER = "X-Request-ID"
@@ -27,7 +30,7 @@ class RequestIdFilter(logging.Filter):
 
 
 class RequestIdMiddleware:
-    """Generate an ID per HTTP request, expose it in logs and the response."""
+    """Generate an ID per HTTP request, expose it in logs, metrics, and the response."""
 
     def __init__(self, app):
         self.app = app
@@ -39,9 +42,13 @@ class RequestIdMiddleware:
 
         request_id = uuid.uuid4().hex
         token = _request_id.set(request_id)
+        started = time.monotonic()
+        status_code = 500
 
         async def send_with_request_id(message):
+            nonlocal status_code
             if message["type"] == "http.response.start":
+                status_code = int(message.get("status", 500))
                 headers = MutableHeaders(scope=message)
                 headers[REQUEST_ID_HEADER] = request_id
             await send(message)
@@ -49,7 +56,18 @@ class RequestIdMiddleware:
         try:
             await self.app(scope, receive, send_with_request_id)
         finally:
+            metrics_registry.record_http_request(
+                method=scope.get("method", "GET"),
+                path=scope.get("path", "/"),
+                status_code=status_code,
+                duration_seconds=time.monotonic() - started,
+            )
             _request_id.reset(token)
+
+
+def _normalize_path(path: str) -> str:
+    stripped = path.rstrip("/")
+    return stripped or "/"
 
 
 class MaxBodySizeMiddleware:
@@ -69,14 +87,17 @@ class MaxBodySizeMiddleware:
     ):
         self.app = app
         self.default_limit = default_limit
-        self.path_limits = path_limits or {}
+        self.path_limits = {
+            _normalize_path(path): limit
+            for path, limit in (path_limits or {}).items()
+        }
 
     async def __call__(self, scope, receive, send):
         if scope["type"] != "http":
             await self.app(scope, receive, send)
             return
 
-        limit = self.path_limits.get(scope["path"], self.default_limit)
+        limit = self.path_limits.get(_normalize_path(scope["path"]), self.default_limit)
 
         declared = None
         for name, value in scope.get("headers", []):

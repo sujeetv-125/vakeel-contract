@@ -19,7 +19,7 @@ from pydantic import BaseModel, Field
 # --------------------------------------------------------------------------- #
 # Enums & literals
 # --------------------------------------------------------------------------- #
-EngineName = Literal["rules", "gemini", "openai_compat"]
+EngineName = Literal["rules", "gemini", "openai_compat","hybrid"]
 
 
 class AnalysisType(str, Enum):
@@ -218,6 +218,7 @@ class SectionMeta(BaseModel):
     model: str
     version: Optional[str] = None
     analyzed_at: datetime
+    perspective: Optional[str] = None
 
 
 class ContractAnalysis(BaseModel):
@@ -228,6 +229,7 @@ class ContractAnalysis(BaseModel):
     status: AnalysisStatus
     analyzed_at: datetime
     duration_seconds: float
+    perspective: Optional[str] = None
     general: Optional[GeneralAnalysis] = None
     clauses: Optional[ClauseExtraction] = None
     risks: Optional[RiskAssessment] = None

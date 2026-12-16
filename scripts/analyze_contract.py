@@ -1,6 +1,6 @@
-"""Analyze a contract text file from the command line.
+"""Analyze a contract file (.txt, .pdf, or .docx) from the command line.
 
-    python -m scripts.analyze_contract contract.txt --types risks summary
+    python -m scripts.analyze_contract contract.pdf --types risks summary
 """
 
 import argparse
@@ -12,6 +12,7 @@ import sys
 from pathlib import Path
 
 from app.config import get_settings
+from app.service.document_parser import DocumentParseError, extract_document
 from app.service.engines.registry import EngineRegistry
 from app.service.errors import ContractAnalysisError
 from app.service.orchestrator import analyze_contract
@@ -19,8 +20,8 @@ from app.service.schemas import AnalysisType
 
 
 async def _run(argv: list[str]) -> int:
-    parser = argparse.ArgumentParser(description="Analyze a contract text file.")
-    parser.add_argument("file", help="Path to a UTF-8 text file containing the contract.")
+    parser = argparse.ArgumentParser(description="Analyze a contract file (.txt, .pdf, .docx).")
+    parser.add_argument("file", help="Path to a .txt, .pdf, or .docx contract file.")
     parser.add_argument("--id", default=None, help="Contract id (default: file name).")
     parser.add_argument(
         "--types",
@@ -31,7 +32,7 @@ async def _run(argv: list[str]) -> int:
     parser.add_argument("--perspective", help='Assess risk for this party, e.g. "the Client".')
     parser.add_argument(
         "--engine",
-        choices=["rules", "gemini", "openai_compat"],
+        choices=["rules", "gemini", "openai_compat", "hybrid"],
         default=None,
         help="Engine override (default: ANALYZER setting).",
     )
@@ -39,20 +40,30 @@ async def _run(argv: list[str]) -> int:
     args = parser.parse_args(argv)
 
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
-    text = await asyncio.to_thread(Path(args.file).read_text, encoding="utf-8")
-
     settings = get_settings()
+
+    try:
+        parsed = await asyncio.to_thread(
+            extract_document,
+            args.file,
+            max_pages=settings.max_pdf_pages,
+        )
+    except (FileNotFoundError, DocumentParseError) as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1
+
     registry = EngineRegistry.from_settings(settings)
 
     try:
         engine = registry.resolve(args.engine)
         result = await analyze_contract(
             args.id or os.path.basename(args.file),
-            text,
+            parsed.text,
             args.types,
             perspective=args.perspective,
             engine=engine,
             max_input_chars=settings.max_contract_chars,
+            page_offsets=parsed.page_offsets or None,
         )
     except ContractAnalysisError as exc:
         print(f"Error: {exc}", file=sys.stderr)

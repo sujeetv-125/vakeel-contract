@@ -11,6 +11,7 @@ import uuid
 
 from bson import ObjectId
 from pymongo.errors import DuplicateKeyError, PyMongoError
+from app.repository import analysis_runs as analysis_runs_repo
 from starlette.concurrency import run_in_threadpool
 
 from app.config import (
@@ -33,7 +34,6 @@ from app.service.document_parser import (
     extract_text,
 )
 from app.service.errors import (
-    AnalysisConflictError,
     ContractNotFoundError,
     InvalidContractIdError,
     UploadContentMismatchError,
@@ -129,7 +129,7 @@ def _clean_filename(raw_filename: str | None) -> str:
 def _validated_extension(filename: str) -> str:
     extension = Path(filename).suffix.lower()
     if extension not in {ext.lower() for ext in ALLOWED_EXTENSIONS}:
-        raise UploadValidationError("Only PDF and TXT files are allowed.")
+        raise UploadValidationError("Only PDF ,DOCX and TXT files are allowed.")
     return extension
 
 
@@ -349,20 +349,22 @@ async def delete_contract(
 ) -> None:
     oid = parse_contract_id(contract_id)
     canonical_id = str(oid)
+    delete_lock: analysis_repo.DeleteLock | None = None
+    contract_deleted = False
 
     try:
         contract = await contracts_repo.find_for_delete(oid, owner_id)
         if contract is None:
             raise ContractNotFoundError("Contract not found.")
 
-        if await analysis_repo.has_active_lease(canonical_id):
-            raise AnalysisConflictError(
-                "This contract is being analyzed; try again when it finishes."
-            )
-
-        await analysis_repo.delete_by_contract_id(canonical_id)
+        delete_lock = await analysis_repo.claim_delete_lock(canonical_id)
         await contracts_repo.delete_by_id(oid)
+        contract_deleted = True
+        await analysis_repo.delete_with_lock(delete_lock)
+        await analysis_runs_repo.delete_by_contract_id(canonical_id)
     except PyMongoError as exc:
+        if delete_lock is not None and not contract_deleted:
+            await analysis_repo.release_delete_lock(delete_lock)
         logger.exception("Failed to delete contract")
         raise UploadStorageError("Could not delete contract.") from exc
 

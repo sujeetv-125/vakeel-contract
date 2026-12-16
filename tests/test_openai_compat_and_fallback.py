@@ -137,7 +137,7 @@ class TestOpenAICompatConfiguration:
         cfg = compat_settings(ANALYZER="auto", GEMINI_API_KEY=None, GOOGLE_API_KEY=None)
         registry = EngineRegistry.from_settings(cfg)
         assert registry.default_engine == "openai_compat"
-        assert set(registry.available_engines) == {"openai_compat", "rules"}
+        assert set(registry.available_engines) == {"hybrid","openai_compat", "rules"}
 
 
 class TestOpenAICompatAnalyzer:

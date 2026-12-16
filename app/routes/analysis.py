@@ -2,15 +2,18 @@
 
 from __future__ import annotations
 
-from typing import Annotated
+from typing import Annotated,Literal
+from fastapi.responses import StreamingResponse
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request, Response
 
 from app.config import get_settings
 from app.models import (
+    AnalysisComparisonResponse,
     AnalysisJobAccepted,
     AnalysisJobRequest,
     AnalysisPublic,
+    AnalysisRunHistoryResponse,
     AnalysisStatusPublic,
 )
 from app.ratelimit import limit_analysis, limit_requests
@@ -200,6 +203,135 @@ async def get_analysis_status(
     except (
         InvalidContractIdError,
         ContractNotFoundError,
+        DatabaseUnavailableError,
+    ) as exc:
+        raise _to_http_error(exc) from exc
+
+
+@router.get("/{contract_id}/runs", response_model=AnalysisRunHistoryResponse)
+async def list_analysis_runs(
+    contract_id: str,
+    owner_id: OwnerId = None,
+    limit: Annotated[int, Query(ge=1, le=100, description="Page size")] = 20,
+    offset: Annotated[int, Query(ge=0, description="Runs to skip")] = 0,
+) -> AnalysisRunHistoryResponse:
+    """List immutable historical analysis runs for a contract, newest first."""
+
+    try:
+        return await analysis_service.list_analysis_runs(
+            contract_id,
+            owner_id=owner_id,
+            limit=limit,
+            offset=offset,
+        )
+    except (
+        InvalidContractIdError,
+        ContractNotFoundError,
+        DatabaseUnavailableError,
+    ) as exc:
+        raise _to_http_error(exc) from exc
+
+
+@router.get("/{contract_id}/compare", response_model=AnalysisComparisonResponse)
+async def compare_analysis_runs(
+    contract_id: str,
+    run_a: Annotated[str, Query(min_length=1, description="First run_id to compare")],
+    run_b: Annotated[str, Query(min_length=1, description="Second run_id to compare")],
+    owner_id: OwnerId = None,
+) -> AnalysisComparisonResponse:
+    """Compare two historical analysis runs (e.g. different engines or perspectives)."""
+
+    try:
+        return await analysis_service.compare_analysis_runs(
+            contract_id,
+            run_a,
+            run_b,
+            owner_id=owner_id,
+        )
+    except (
+        InvalidContractIdError,
+        ContractNotFoundError,
+        AnalysisNotFoundError,
+        DatabaseUnavailableError,
+    ) as exc:
+        raise _to_http_error(exc) from exc
+
+@router.get("/{contract_id}/events")
+async def stream_analysis_events(
+    contract_id: str,
+    owner_id: OwnerId = None,
+) -> StreamingResponse:
+    """Stream Server-Sent Events (SSE) for a background analysis job until completion."""
+
+    try:
+        iterator = analysis_service.stream_analysis_events(
+            contract_id,
+            owner_id=owner_id,
+        )
+        # Prime the first event eagerly so 400/404/503 errors surface as proper HTTP status codes.
+        first_chunk = await anext(iterator)
+    except (
+        InvalidContractIdError,
+        ContractNotFoundError,
+        DatabaseUnavailableError,
+    ) as exc:
+        raise _to_http_error(exc) from exc
+
+    async def _body():
+        yield first_chunk
+        async for chunk in iterator:
+            yield chunk
+
+    return StreamingResponse(
+        _body(),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "X-Accel-Buffering": "no",
+        },
+    )
+
+
+@router.get("/{contract_id}/export")
+async def export_analysis(
+    contract_id: str,
+    format: Annotated[
+        Literal["markdown", "json"],
+        Query(description="Export format: markdown (lawyer-ready brief) or json."),
+    ] = "markdown",
+    owner_id: OwnerId = None,
+) -> Response:
+    """Export a saved contract analysis as a Markdown review brief or JSON document."""
+
+    try:
+        if format == "json":
+            public = await analysis_service.get_analysis(
+                contract_id,
+                owner_id=owner_id,
+            )
+            return Response(
+                content=public.model_dump_json(indent=2),
+                media_type="application/json",
+                headers={
+                    "Content-Disposition": f'attachment; filename="vakeel-review-{public.contract_id}.json"'
+                },
+            )
+
+        download_name, markdown = await analysis_service.export_analysis_markdown(
+            contract_id,
+            owner_id=owner_id,
+        )
+        return Response(
+            content=markdown,
+            media_type="text/markdown; charset=utf-8",
+            headers={
+                "Content-Disposition": f'attachment; filename="{download_name}"'
+            },
+        )
+    except (
+        InvalidContractIdError,
+        ContractNotFoundError,
+        AnalysisNotFoundError,
         DatabaseUnavailableError,
     ) as exc:
         raise _to_http_error(exc) from exc

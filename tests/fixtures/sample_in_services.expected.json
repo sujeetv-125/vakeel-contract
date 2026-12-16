@@ -3,6 +3,7 @@
   "engine": "rules",
   "model": "rules",
   "status": "complete",
+  "perspective": null,
   "errors": {},
   "warnings": [
     "Keyword-based analysis: no language understanding; verify against the source."

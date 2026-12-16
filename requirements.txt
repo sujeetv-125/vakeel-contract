@@ -11,3 +11,4 @@ pypdf==7.3.1
 python-multipart==0.0.34
 charset-normalizer==3.5.3
 PyYAML==6.0.5
+defusedxml==0.7.1

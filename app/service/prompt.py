@@ -4,7 +4,7 @@ from app.service.schemas import AnalysisType
 
 # Bump when any prompt or schema changes, so stored results can be traced back to
 # the instructions that produced them.
-PROMPT_VERSION = "2026-12-14.1"
+PROMPT_VERSION = "2026-12-16.1"
 
 # --------------------------------------------------------------------------- #
 # System instruction (sent once per request, applies to every analysis)
@@ -150,12 +150,14 @@ PROMPTS: dict[AnalysisType, str] = {
 }
 
 _CONTRACT_TAG = re.compile(r"<\s*/?\s*contract\s*>", re.IGNORECASE)
+_RULE_SCREENING_TAG = re.compile(r"<\s*/?\s*rule_screening\s*>", re.IGNORECASE)
 _MAX_PERSPECTIVE_CHARS = 120
 
 
 def _sanitize_contract_text(text: str) -> str:
-    """Stop the contract from closing (or reopening) our <contract> delimiter."""
-    return _CONTRACT_TAG.sub(lambda m: m.group(0).replace("<", "[").replace(">", "]"), text)
+    """Stop the contract from closing (or reopening) our prompt delimiters."""
+    cleaned = _CONTRACT_TAG.sub(lambda m: m.group(0).replace("<", "[").replace(">", "]"), text)
+    return _RULE_SCREENING_TAG.sub(lambda m: m.group(0).replace("<", "[").replace(">", "]"), cleaned)
 
 
 def _perspective_note(perspective: str | None) -> str:
@@ -176,6 +178,7 @@ def build_prompt(
     contract_text: str,
     *,
     perspective: str | None = None,
+    rule_hints: str | None = None,
 ) -> str:
     """
     Return the final user prompt for one analysis.
@@ -185,4 +188,17 @@ def build_prompt(
     """
     template = PROMPTS[AnalysisType(analysis_type)]
     prompt = template.replace("{perspective_note}", _perspective_note(perspective))
-    return prompt.replace("{contract_text}", _sanitize_contract_text(contract_text))
+    prompt = prompt.replace("{contract_text}", _sanitize_contract_text(contract_text))
+
+    if rule_hints and rule_hints.strip():
+        safe_hints = _sanitize_contract_text(rule_hints.strip())
+        prompt = (
+            f"{prompt}\n"
+            "Deterministic rule-screening priors (verify each item against <contract>; "
+            "apply legal nuance and statutory exceptions, discard false positives, and "
+            "still report paraphrased clauses or risks not caught by regex):\n"
+            "<rule_screening>\n"
+            f"{safe_hints}\n"
+            "</rule_screening>\n"
+        )
+    return prompt

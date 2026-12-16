@@ -1,8 +1,14 @@
+from __future__ import annotations
+
 from dataclasses import dataclass, field
 from pathlib import Path
 import re
+from typing import Any
+import zipfile
 
 from charset_normalizer import from_bytes
+from defusedxml import ElementTree as ET
+from defusedxml.common import DefusedXmlException
 from pypdf import PdfReader
 from pypdf.errors import PyPdfError
 
@@ -20,6 +26,10 @@ class ParsedDocument:
 
 
 _SNIFF_BYTES = 8192
+_DOCX_XML_MEMBER = "word/document.xml"
+_MAX_DOCX_XML_BYTES = 50 * 1024 * 1024  # 50 MB uncompressed XML cap (zip-bomb guard)
+_MAX_DOCX_COMPRESSION_RATIO = 100.0
+_WORD_NS = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
 
 
 def _normalize_page_text(raw: str) -> str:
@@ -30,11 +40,13 @@ def _normalize_page_text(raw: str) -> str:
 def detect_content_mismatch(path: str | Path, extension: str) -> str | None:
     """Return a user-facing message when the file content contradicts its extension.
 
-    Extensions are trivially spoofed, so the first bytes are checked as well: a PDF
-    must carry the ``%PDF-`` header and a text file must not look binary.
+    Extensions are trivially spoofed, so the file signature is checked as well:
+    a PDF must carry ``%PDF-``, a TXT must not look binary, and a DOCX must be a
+    valid ZIP archive containing ``word/document.xml``.
     """
 
-    with Path(path).open("rb") as handle:
+    target = Path(path)
+    with target.open("rb") as handle:
         head = handle.read(_SNIFF_BYTES)
 
     if extension == ".pdf":
@@ -43,6 +55,15 @@ def detect_content_mismatch(path: str | Path, extension: str) -> str | None:
     elif extension == ".txt":
         if b"\x00" in head:
             return "The file looks like binary data, not a text document."
+    elif extension == ".docx":
+        if not head.startswith(b"PK\x03\x04"):
+            return "The file is not a valid DOCX document."
+        try:
+            with zipfile.ZipFile(target, "r") as archive:
+                if _DOCX_XML_MEMBER not in archive.namelist():
+                    return "The file is not a valid DOCX document."
+        except (zipfile.BadZipFile, OSError):
+            return "The file is not a valid DOCX document."
     return None
 
 
@@ -81,6 +102,100 @@ def _decode_text_file(path: Path) -> str:
         ) from exc
 
 
+def _paragraph_text(paragraph: Any) -> str:
+    parts: list[str] = []
+    for node in paragraph.iter():
+        tag = node.tag
+        if tag == f"{_WORD_NS}t" and node.text:
+            parts.append(node.text)
+        elif tag == f"{_WORD_NS}tab":
+            parts.append("\t")
+        elif tag in (f"{_WORD_NS}br", f"{_WORD_NS}cr"):
+            parts.append("\n")
+    return "".join(parts).strip()
+
+
+def _table_lines(table: Any) -> list[str]:
+    rows: list[str] = []
+    for row in table.findall(f"{_WORD_NS}tr"):
+        cells: list[str] = []
+        for cell in row.findall(f"{_WORD_NS}tc"):
+            cell_parts = [
+                text
+                for p in cell.findall(f"{_WORD_NS}p")
+                if (text := _paragraph_text(p))
+            ]
+            cell_text = " ".join(cell_parts).strip()
+            if cell_text:
+                cells.append(cell_text)
+        if cells:
+            rows.append(" | ".join(cells))
+    return rows
+
+
+def _extract_docx(path: Path) -> str:
+    """Safely extract paragraphs and tables in reading order from a DOCX archive."""
+
+    try:
+        with zipfile.ZipFile(path, "r") as archive:
+            try:
+                info = archive.getinfo(_DOCX_XML_MEMBER)
+            except KeyError as exc:
+                raise DocumentParseError("The DOCX file is missing document content.") from exc
+
+            if info.file_size > _MAX_DOCX_XML_BYTES:
+                raise DocumentParseError("The DOCX content exceeds safe decompression limits.")
+            if (
+                info.compress_size > 0
+                and info.file_size > 5 * 1024 * 1024
+                and (info.file_size / info.compress_size) > _MAX_DOCX_COMPRESSION_RATIO
+            ):
+                raise DocumentParseError("The DOCX archive exceeds safe compression limits.")
+
+            with archive.open(info, "r") as member:
+                raw_xml = member.read(_MAX_DOCX_XML_BYTES + 1)
+    except DocumentParseError:
+        raise
+    except (zipfile.BadZipFile, zipfile.LargeZipFile, RuntimeError, OSError) as exc:
+        raise DocumentParseError("The DOCX file could not be read; it may be corrupt.") from exc
+
+    if len(raw_xml) > _MAX_DOCX_XML_BYTES:
+        raise DocumentParseError("The DOCX content exceeds safe decompression limits.")
+
+    xml_head = raw_xml[:4096].upper()
+    if b"<!DOCTYPE" in xml_head or b"<!ENTITY" in xml_head:
+        raise DocumentParseError("The DOCX XML contains disallowed DTD or entity declarations.")
+
+    try:
+        root = ET.fromstring(raw_xml)
+    except DefusedXmlException as exc:
+        raise DocumentParseError(
+            "The DOCX XML contains disallowed DTD or entity declarations."
+        ) from exc
+    except ET.ParseError as exc:
+        raise DocumentParseError("The DOCX XML could not be parsed; it may be corrupt.") from exc
+
+    body = root.find(f"{_WORD_NS}body")
+    if body is None:
+        raise DocumentParseError("No extractable text found in the document.")
+
+    blocks: list[str] = []
+    for child in body:
+        if child.tag == f"{_WORD_NS}p":
+            text = _paragraph_text(child)
+            if text:
+                blocks.append(text)
+        elif child.tag == f"{_WORD_NS}tbl":
+            rows = _table_lines(child)
+            if rows:
+                blocks.append("\n".join(rows))
+
+    extracted = _normalize_page_text("\n\n".join(blocks)).strip()
+    if not extracted:
+        raise DocumentParseError("No extractable text found in the document.")
+    return extracted
+
+
 def extract_document(
     file_path: str | Path,
     *,
@@ -101,6 +216,9 @@ def extract_document(
             raise DocumentParseError("No extractable text found in the document.")
         return ParsedDocument(text=text, page_offsets=[])
 
+    if extension == ".docx":
+        return ParsedDocument(text=_extract_docx(path), page_offsets=[])
+
     if extension == ".pdf":
         try:
             reader = PdfReader(str(path))
@@ -108,16 +226,19 @@ def extract_document(
             if reader.is_encrypted:
                 raise DocumentParseError("Encrypted PDF files are not supported.")
 
-            if max_pages is not None and len(reader.pages) > max_pages:
+            page_count = len(reader.pages)
+            if max_pages is not None and page_count > max_pages:
                 raise DocumentParseError(
-                    f"The PDF has {len(reader.pages)} pages; the limit is {max_pages}."
+                    f"The PDF has {page_count} pages; the limit is {max_pages}."
                 )
 
             extracted_pages: list[tuple[int, str]] = []
             for page_number, page in enumerate(reader.pages, start=1):
                 page_text = page.extract_text()
                 if page_text:
-                    normalized = _normalize_page_text(page_text)
+                    # Strip leading/trailing newlines so joining pages with "\n\n"
+                    # can never produce 4+ newlines that shift orchestrator offsets.
+                    normalized = _normalize_page_text(page_text).strip("\n")
                     if normalized.strip():
                         extracted_pages.append((page_number, normalized))
         except PyPdfError as exc:
@@ -126,6 +247,11 @@ def extract_document(
             ) from exc
 
         if not extracted_pages:
+            if page_count > 0:
+                raise DocumentParseError(
+                    "No extractable text found in the document. "
+                    "If this is a scanned or image-only PDF, run OCR before uploading."
+                )
             raise DocumentParseError("No extractable text found in the document.")
 
         parts: list[str] = []
@@ -158,10 +284,10 @@ def extract_document(
 
         return ParsedDocument(text=text, page_offsets=page_offsets)
 
-    raise DocumentParseError("Unsupported file format. Only PDF and TXT are supported.")
+    raise DocumentParseError("Unsupported file format. Only PDF, DOCX, and TXT are supported.")
 
 
 def extract_text(file_path: str | Path, *, max_pages: int | None = None) -> str:
-    """Extract text from a PDF or TXT document."""
+    """Extract text from a PDF, DOCX, or TXT document."""
 
     return extract_document(file_path, max_pages=max_pages).text
