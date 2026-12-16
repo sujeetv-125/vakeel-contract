@@ -2,7 +2,7 @@ import logging
 import os
 from contextlib import asynccontextmanager
 
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Response
 from fastapi.middleware.cors import CORSMiddleware
 
 from app import __version__
@@ -14,10 +14,14 @@ from app.config import (
 )
 from app.database import close_db, init_db, ping_db
 from app.logging_config import configure_logging
+from app.metrics import metrics_registry
 from app.middleware import MaxBodySizeMiddleware, RequestIdMiddleware
 from app.routes.analysis import router as analysis_router
 from app.routes.contracts import router as contracts_router
-from app.service.analysis_service import shutdown_background_jobs
+from app.service.analysis_service import (
+    active_background_job_count,
+    shutdown_background_jobs,
+)
 from app.service.engines.registry import EngineRegistry
 
 
@@ -95,6 +99,21 @@ async def ready():
     if not await ping_db():
         raise HTTPException(status_code=503, detail="Database is not reachable.")
     return {"status": "ready"}
+
+
+@app.get("/metrics", tags=["operations"])
+def metrics() -> Response:
+    """Prometheus-compatible operational and LLM telemetry endpoint."""
+
+    if not get_settings().metrics_enabled:
+        raise HTTPException(status_code=404, detail="Metrics endpoint is disabled.")
+    payload = metrics_registry.render_prometheus(
+        active_jobs=active_background_job_count()
+    )
+    return Response(
+        content=payload,
+        media_type="text/plain; version=0.0.4; charset=utf-8",
+    )
 
 
 app.include_router(contracts_router)

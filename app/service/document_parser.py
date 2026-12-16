@@ -1,10 +1,14 @@
+from __future__ import annotations
+
 from dataclasses import dataclass, field
 from pathlib import Path
 import re
-from defusedxml import ElementTree as ET
+from typing import Any
 import zipfile
 
 from charset_normalizer import from_bytes
+from defusedxml import ElementTree as ET
+from defusedxml.common import DefusedXmlException
 from pypdf import PdfReader
 from pypdf.errors import PyPdfError
 
@@ -98,7 +102,7 @@ def _decode_text_file(path: Path) -> str:
         ) from exc
 
 
-def _paragraph_text(paragraph: ET.Element) -> str:
+def _paragraph_text(paragraph: Any) -> str:
     parts: list[str] = []
     for node in paragraph.iter():
         tag = node.tag
@@ -111,7 +115,7 @@ def _paragraph_text(paragraph: ET.Element) -> str:
     return "".join(parts).strip()
 
 
-def _table_lines(table: ET.Element) -> list[str]:
+def _table_lines(table: Any) -> list[str]:
     rows: list[str] = []
     for row in table.findall(f"{_WORD_NS}tr"):
         cells: list[str] = []
@@ -164,6 +168,10 @@ def _extract_docx(path: Path) -> str:
 
     try:
         root = ET.fromstring(raw_xml)
+    except DefusedXmlException as exc:
+        raise DocumentParseError(
+            "The DOCX XML contains disallowed DTD or entity declarations."
+        ) from exc
     except ET.ParseError as exc:
         raise DocumentParseError("The DOCX XML could not be parsed; it may be corrupt.") from exc
 

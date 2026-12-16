@@ -2,7 +2,17 @@ import json
 import logging
 import logging.config
 import os
+from typing import Any
 
+
+_STRUCTURED_EXTRA_KEYS = (
+    "contract_id",
+    "run_id",
+    "engine",
+    "model",
+    "status_code",
+    "duration_ms",
+)
 
 LOG_CONFIG = {
     "version": 1,
@@ -42,13 +52,17 @@ class JsonFormatter(logging.Formatter):
     """One JSON object per line, ready for log shippers (ELK, Loki, CloudWatch)."""
 
     def format(self, record: logging.LogRecord) -> str:
-        payload = {
+        payload: dict[str, Any] = {
             "ts": self.formatTime(record, "%Y-%m-%dT%H:%M:%S%z"),
             "level": record.levelname,
             "logger": record.name,
             "request_id": getattr(record, "request_id", "-"),
             "message": record.getMessage(),
         }
+        for key in _STRUCTURED_EXTRA_KEYS:
+            value = getattr(record, key, None)
+            if value is not None:
+                payload[key] = value
         if record.exc_info:
             payload["exception"] = self.formatException(record.exc_info)
         return json.dumps(payload, ensure_ascii=False)

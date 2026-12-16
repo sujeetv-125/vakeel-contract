@@ -5,6 +5,9 @@ from __future__ import annotations
 import asyncio
 import logging
 from typing import Any
+from collections.abc import AsyncIterator
+import json
+from app.service.report_exporter import render_markdown_report
 
 from bson import ObjectId
 from pymongo.errors import PyMongoError
@@ -541,3 +544,63 @@ async def compare_analysis_runs(
         warnings_only_in_a=sorted(warnings_a - warnings_b),
         warnings_only_in_b=sorted(warnings_b - warnings_a),
     )
+
+def active_background_job_count() -> int:
+    """Return the number of background analysis tasks currently running in this process."""
+
+    return len(_background_tasks)
+
+
+async def export_analysis_markdown(
+    contract_id: str,
+    *,
+    owner_id: str | None = None,
+) -> tuple[str, str]:
+    """Return ``(download_filename, markdown_brief)`` for a contract's saved analysis."""
+
+    oid = parse_contract_id(contract_id)
+    canonical_id = str(oid)
+
+    try:
+        contract = await contracts_repo.find_public_by_id(oid, owner_id)
+        if contract is None:
+            raise ContractNotFoundError("Contract not found.")
+        document = await analysis_repo.find_analysis_document(canonical_id)
+    except PyMongoError as exc:
+        logger.error("Failed to export analysis: %s", exc.__class__.__name__)
+        raise DatabaseUnavailableError("The analysis service is temporarily unavailable.") from exc
+
+    if document is None:
+        raise AnalysisNotFoundError("No analysis found for this contract.")
+
+    public = AnalysisPublic.from_document(document)
+    source_name = str(contract.get("filename") or "") or None
+    markdown = render_markdown_report(public, filename=source_name)
+    download_name = f"vakeel-review-{canonical_id}.md"
+    return download_name, markdown
+
+
+async def stream_analysis_events(
+    contract_id: str,
+    *,
+    owner_id: str | None = None,
+    max_events: int = 240,
+) -> AsyncIterator[str]:
+    """Yield Server-Sent Events (SSE) tracking an analysis job until it reaches a terminal state."""
+
+    initial = await get_analysis_status(contract_id, owner_id=owner_id)
+    poll_interval = get_settings().sse_poll_interval_seconds
+    last_payload: str | None = None
+
+    current = initial
+    for _ in range(max_events):
+        serialized = json.dumps(current.model_dump(mode="json"))
+        if serialized != last_payload:
+            yield f"event: status\ndata: {serialized}\n\n"
+            last_payload = serialized
+
+        if current.state != "in_progress":
+            return
+
+        await asyncio.sleep(poll_interval)
+        current = await get_analysis_status(contract_id, owner_id=owner_id)

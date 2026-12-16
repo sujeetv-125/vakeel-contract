@@ -8,12 +8,16 @@ import pytest
 import pytest_asyncio
 from bson import ObjectId
 
+import app.main as main_module
 import app.ratelimit as ratelimit_module
 import app.security as security_module
 from app import database
 from app.config import Settings, reset_settings_cache
-from app.database import ANALYSIS_INDEX_NAME, CONTRACTS_OWNER_SHA256_INDEX
-from app.database import ANALYSIS_RUNS_RUN_ID_INDEX
+from app.database import (
+    ANALYSIS_INDEX_NAME,
+    ANALYSIS_RUNS_RUN_ID_INDEX,
+    CONTRACTS_OWNER_SHA256_INDEX,
+)
 from app.main import app as fastapi_app
 from app.ratelimit import reset_rate_limits
 from app.routes import analysis as analysis_routes
@@ -56,6 +60,7 @@ def configure(monkeypatch):
     def _configure(**overrides) -> Settings:
         settings = build_settings(**overrides)
         for module in (
+            main_module,
             security_module,
             ratelimit_module,
             contracts_service,
@@ -132,11 +137,11 @@ def add_contract(
 
     document = {
         "_id": ObjectId(),
-        "filename": "agreement.txt",
+        "filename": extra.pop("filename", "agreement.txt"),
         "size_bytes": len(text),
         "sha256": extra.pop("sha256", "a" * 64),
         "text_content": text,
-        "status": "uploaded",
+        "status": extra.pop("status", "uploaded"),
         "created_at": extra.pop("created_at", None),
         **extra,
     }

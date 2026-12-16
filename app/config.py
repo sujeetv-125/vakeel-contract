@@ -128,10 +128,22 @@ class Settings(BaseSettings):
         description="Maximum extracted character count accepted for upload and analysis.",
     )
 
-    # Logging
+    # Logging & observability
     log_format: Literal["text", "json"] = Field(
         default="text",
         validation_alias="LOG_FORMAT",
+    )
+    metrics_enabled: bool = Field(
+        default=True,
+        validation_alias="METRICS_ENABLED",
+        description="Expose Prometheus-compatible metrics on GET /metrics.",
+    )
+    sse_poll_interval_seconds: float = Field(
+        default=0.5,
+        gt=0,
+        le=30.0,
+        validation_alias="SSE_POLL_INTERVAL_SECONDS",
+        description="Polling interval for GET /analysis/{contract_id}/events SSE streams.",
     )
 
     # Analyzer selection & degradation

@@ -1,364 +1,307 @@
-# Vakeel Contract
+# Vakeel Contract API
 
-[![CI](https://github.com/sujeetv-125/vakeel-contract/actions/workflows/ci.yml/badge.svg)](https://github.com/sujeetv-125/vakeel-contract/actions/workflows/ci.yml)
-![Python](https://img.shields.io/badge/python-3.11%20|%203.12-blue)
-![FastAPI](https://img.shields.io/badge/FastAPI-async-009688)
-![MongoDB](https://img.shields.io/badge/MongoDB-8.0-47A248)
-![License](https://img.shields.io/badge/license-MIT-green)
+[![CI](https://img.shields.io/badge/CI-GitHub%20Actions-2088FF?logo=githubactions&logoColor=white)](.github/workflows/ci.yml)
+[![Python](https://img.shields.io/badge/Python-3.11%20%7C%203.12-3776AB?logo=python&logoColor=white)](pyproject.toml)
+[![FastAPI](https://img.shields.io/badge/FastAPI-Async%20REST%20%2B%20SSE-009688?logo=fastapi&logoColor=white)](app/main.py)
+[![MongoDB](https://img.shields.io/badge/MongoDB-8.0%20Async%20PyMongo-47A248?logo=mongodb&logoColor=white)](app/database.py)
+[![License](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
 
-**An API and CLI that reads PDF or TXT contracts, extracts key clauses, flags risky terms, and writes a plain-English summary—offline out of the box, or powered by Google Gemini / any OpenAI-compatible LLM.**
+An asynchronous, production-oriented **contract review and legal risk analysis backend** built with FastAPI, native async PyMongo, Pydantic v2, and a pluggable **Hybrid (Symbolic Rules + LLM)** analysis engine.
 
----
+Vakeel ingests `.pdf`, `.docx`, and `.txt` contracts, extracts structured clauses and party-perspective risks, grounds every extracted quote back to exact character spans and PDF page numbers, and coordinates concurrent analyses using server-time fenced leases and an immutable run-history log.
 
-## What is this? (In plain English)
-
-Reading a 15-page service agreement, NDA, or employment contract to check for hidden traps (uncapped liability, one-sided termination, unenforceable non-competes, missing clauses) takes time.
-
-**Vakeel Contract** automates that first-pass review:
-
-1. **You give it a contract** (a `.pdf` or `.txt` file).
-2. **It extracts the text** and tracks which page each paragraph came from.
-3. **It produces four structured JSON reports**:
-   - **General overview** — contract type, parties, roles, effective date, key terms, and plain-language summary.
-   - **Clause extraction** — verbatim quotes for `payment`, `termination`, `confidentiality`, `liability_indemnification`, `force_majeure`, and `governing_law_jurisdiction`, along with missing clause types and exact character/page locations.
-   - **Risk assessment** — severity-ranked risks (`critical`, `high`, `medium`, `low`), why each matters, and suggested negotiation points—optionally tailored to one side (for example, `"the Vendor"` or `"the Client"`).
-   - **Executive summary** — obligations grouped by party, key dates/amounts, and whether signature blocks look blank.
-
-You do **not** need an AI API key or a database just to try it. It ships with a deterministic **YAML rules engine** (including an Indian law pack covering sections of the Indian Contract Act, 1872 and Arbitration and Conciliation Act, 1996) that runs completely offline. When you want deeper language understanding, plug in **Google Gemini**, **OpenAI**, **Groq**, **OpenRouter**, or local **Ollama / vLLM**.
-
-> **Note:** Vakeel Contract is a backend engineering project meant to speed up first-pass review. It is not legal advice and does not replace a qualified lawyer.
+> **Disclaimer:** Vakeel Contract API is built to assist human reviewers and legal workflows. Its outputs do not constitute formal legal advice.
 
 ---
 
-## Try it in 60 seconds (no API keys, no database)
+## Architecture Overview
 
-Requires **Python 3.11 or 3.12**.
+```mermaid
+flowchart LR
+    Client["HTTP / SSE / CLI Client"]
+    MW["Middleware<br/>X-Request-ID · MaxBodySize · CORS"]
+    Routes["Thin HTTP Adapters<br/>/contracts · /analysis · /metrics"]
+    Svc["Domain Services<br/>contracts_service · analysis_service<br/>orchestrator · report_exporter"]
+    Reg["EngineRegistry (app.state)"]
+    Rules["RulesEngine<br/>rules/core.yaml + rules/in.yaml"]
+    Gemini["GeminiEngine<br/>(google-genai)"]
+    OAI["OpenAICompatAnalyzer<br/>(OpenAI · Groq · OpenRouter · Ollama · vLLM)"]
+    Hybrid["HybridEngine<br/>(Rule Priors + LLM Legal Verification)"]
+    Repos["Repositories<br/>contracts · analysis · analysis_runs"]
+    Mongo[("MongoDB 8.0<br/>contracts · analysis · analysis_runs")]
 
-```bash
-git clone [https://github.com/sujeetv-125/vakeel-contract.git](https://github.com/sujeetv-125/vakeel-contract.git)
-cd vakeel-contract
+    Client --> MW --> Routes --> Svc
+    Svc --> Reg
+    Reg --> Rules
+    Reg --> Gemini
+    Reg --> OAI
+    Reg --> Hybrid
+    Hybrid --> Rules
+    Hybrid --> Gemini
+    Hybrid --> OAI
+    Svc --> Repos --> Mongo
 ```
 
-Create a virtual environment and install dependencies:
+See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the fenced-lease state machine, MongoDB schema/index design, and multi-worker scaling notes.
 
-**Linux / macOS:**
+---
+
+## Engineering Highlights
+
+| Area | What Is Implemented | Key Files |
+| :--- | :--- | :--- |
+| **Fenced Distributed Leases** | Atomic server-time (`$$NOW`) MongoDB aggregation-pipeline lease acquisition, monotonic `analysis_fence` counters, 30s background heartbeats, startup stale-lease recovery, and lease-fenced contract deletion to prevent TOCTOU races | `app/repository/analysis.py`, `app/database.py`, `app/service/contracts_service.py` |
+| **Pluggable Multi-Engine AI** | Strategy protocol supporting **Hybrid** (`rules` + LLM), **Google Gemini** (`google-genai`), **OpenAI-compatible** endpoints (with `json_schema` mode + automatic `json_object` fallback), and an **Offline YAML Rules** engine with per-run scan caching | `app/service/engines/hybrid.py`, `app/service/engines/gemini.py`, `app/service/engines/openai_compat.py`, `app/service/engines/rules.py` |
+| **Indian Statutory Rule Packs** | Anti-ReDoS bounded-regex YAML loader covering **Indian Contract Act, 1872** (Sections 27, 28, 74), **Arbitration and Conciliation Act, 1996** (Section 12(5)), and **Indian Stamp Act, 1899** (Section 35), auto-activated on Indian legal markers | `rules/in.yaml`, `rules/core.yaml`, `app/service/engines/rule_loader.py` |
+| **Post-Hoc Evidence Grounding** | Normalizes smart quotes and whitespace with a character-index map to verify verbatim LLM quotes, attach `char_start`, `char_end`, and 1-based PDF `page` numbers, and emit warnings for paraphrased quotes | `app/service/orchestrator.py`, `app/service/document_parser.py` |
+| **Graceful Degradation & Provenance** | Per-section `FALLBACK_TO_RULES=true` resilience, partial-run section merging without wiping prior results, per-section `section_meta` provenance (engine, model, version, risk perspective), and immutable `analysis_runs` diffing | `app/service/orchestrator.py`, `app/repository/analysis_runs.py` |
+| **Defense-in-Depth Security** | Constant-time API key checks (`hmac.compare_digest` without early exit), SHA-256 `owner_id` tenant isolation, explicit public allowlist models, magic-byte file sniffing, XXE/zip-bomb `.docx` guards, streaming body-size limits, and `<contract>` delimiter sanitization | `app/security.py`, `app/middleware.py`, `app/service/document_parser.py`, `app/service/prompt.py` |
+| **Observability & Exports** | Prometheus `GET /metrics` (latency histograms, section/fallback counters, LLM token usage, active jobs), structured JSON logs with `X-Request-ID`, Server-Sent Events (`/events`), and Markdown legal brief exports (`/export`) | `app/metrics.py`, `app/logging_config.py`, `app/service/report_exporter.py` |
+
+---
+
+## Quickstart (Zero API Keys Required)
+
+Vakeel works completely offline out of the box with `ANALYZER=rules` and automatically enables `gemini`, `openai_compat`, and `hybrid` when provider credentials are configured.
+
+### Option 1: Docker Compose (API + MongoDB 8.0)
+
+```bash
+cp .env.example .env
+# Edit .env if you want to enable auth or add GEMINI_API_KEY / OPENAI_COMPAT_*
+docker compose up --build -d
+
+# Check readiness
+curl -s http://localhost:8000/ready
+```
+
+Open interactive API docs at **http://localhost:8000/docs**.
+
+### Option 2: Local Python Environment
+
 ```bash
 python3 -m venv .venv
 source .venv/bin/activate
 pip install -r requirements-dev.txt
-```
 
-**Windows (PowerShell):**
-```powershell
-py -m venv .venv
-.venv\Scripts\Activate.ps1
-pip install -r requirements-dev.txt
-```
-
-Run the offline demo on the bundled Indian Master Services Agreement (`samples/indian_msa.txt`):
-
-**Linux / macOS:**
-```bash
-make demo
-```
-
-**Windows (or anywhere without `make`):**
-```bash
-python -c "import os, subprocess, sys; os.environ.update({'MONGODB_URI': 'mongodb://localhost:27017', 'ANALYZER': 'rules'}); sys.exit(subprocess.call([sys.executable, '-m', 'scripts.analyze_contract', 'samples/indian_msa.txt', '--perspective', 'the Vendor']))"
-```
-
-### What the output looks like
-
-Running the demo against `samples/indian_msa.txt` produces validated JSON like this (trimmed for readability):
-
-```json
-{
-  "contract_id": "indian_msa.txt",
-  "engine": "rules",
-  "model": "rules",
-  "status": "complete",
-  "warnings": [
-    "Keyword-based analysis: no language understanding; verify against the source."
-  ],
-  "clauses": {
-    "clauses": [
-      {
-        "clause_type": "payment",
-        "clause_number": "1",
-        "clause_text": "1. Payment Terms\nThe Client shall pay INR 5,00,000 within 30 days of invoice receipt. Applicable GST shall be charged extra on each invoice.",
-        "rule_id": "clause.payment",
-        "char_start": 236,
-        "char_end": 376,
-        "page": null
-      }
-    ],
-    "missing_clause_types": ["liability_indemnification", "force_majeure"]
-  },
-  "risks": {
-    "overall_risk_level": "critical",
-    "risks": [
-      {
-        "category": "legal",
-        "severity": "high",
-        "clause_number": "4",
-        "rule_id": "in.risk.post_termination_non_compete",
-        "description": "Post-termination non-compete restriction may be void under Section 27 of the Indian Contract Act, 1872.",
-        "mitigation": "Replace post-termination non-competes with narrowly tailored confidentiality, IP protection, and reasonable non-solicitation covenants, and consult Indian counsel."
-      }
-    ]
-  }
-}
-```
-
----
-
-## Run the full Web API (Step-by-step)
-
-To upload PDFs/TXTs, store contracts in MongoDB, run background analysis jobs, and use the interactive web docs, you need **Docker** (for MongoDB) plus an API key of your own choosing.
-
-### Step 1: Create your `.env` file
-
-```bash
 cp .env.example .env
-```
-
-Generate a random API key (used to protect your API endpoints) and paste it into `API_KEYS=` inside `.env`:
-
-```bash
-python -c "import secrets; print(secrets.token_urlsafe(32))"
-```
-
-*(Optional: If you want to use Google Gemini instead of the offline rules engine, also set `GEMINI_API_KEY=...` in `.env`.)*
-
-### Step 2: Start MongoDB and the API
-
-**Option A — Everything in Docker (easiest):**
-```bash
-docker compose --profile app up --build
-```
-
-**Option B — MongoDB in Docker, API running locally with auto-reload:**
-```bash
-docker compose up -d mongodb
 uvicorn app.main:app --reload
 ```
 
-> Make sure `MONGODB_URI` in `.env` uses `localhost` when running `uvicorn` on your host machine, and `mongodb` when running the API inside Docker Compose.
-
-### Step 3: Use it in your browser (no `curl` required)
-
-1. Open **<http://127.0.0.1:8000/docs>**.
-2. Click the green **Authorize** button at the top right, paste your `API_KEYS` value, and click **Authorize**.
-3. Open **`POST /contracts/upload`**, click **Try it out**, pick `samples/indian_msa.txt` (or any PDF/TXT contract), and click **Execute**. Copy the returned `contract_id`.
-4. Open **`POST /analysis/{contract_id}/jobs`**, paste the `contract_id`, click **Execute** (returns `202 Accepted` immediately).
-5. Open **`GET /analysis/{contract_id}/status`** until `state` becomes `"succeeded"`, then fetch the full report from **`GET /analysis/{contract_id}`**.
-
-### Step 4: Or use `curl` from the terminal
+### Option 3: Zero-Database CLI (`.txt`, `.pdf`, or `.docx`)
 
 ```bash
-export API_KEY="<paste your API_KEYS value>"
-BASE="[http://127.0.0.1:8000](http://127.0.0.1:8000)"
-
-# 1. Upload a contract (re-uploading the same file returns the existing ID with "duplicate": true)
-curl -s -H "X-API-Key: $API_KEY" \
-  -F "file=@./samples/indian_msa.txt" \
-  "$BASE/contracts/upload"
-
-# 2. Start a background analysis job (replace <ID> with contract_id from step 1)
-curl -s -X POST -H "X-API-Key: $API_KEY" -H "Content-Type: application/json" \
-  -d '{"types": ["clauses", "risks", "summary"], "perspective": "the Vendor", "engine": "rules"}' \
-  "$BASE/analysis/<ID>/jobs"
-
-# 3. Check progress
-curl -s -H "X-API-Key: $API_KEY" "$BASE/analysis/<ID>/status"
-
-# 4. Read the completed analysis
-curl -s -H "X-API-Key: $API_KEY" "$BASE/analysis/<ID>"
+MONGODB_URI=mongodb://localhost:27017 ANALYZER=rules \
+  python -m scripts.analyze_contract samples/indian_msa.txt --perspective "the Vendor"
 ```
 
 ---
 
-## Choosing an analysis engine
+## End-to-End API Walkthrough
 
-Set the default engine via `ANALYZER` in `.env`, or override it per request (`{"engine": "rules"}` on `/jobs`, or `?engine=rules` on `/analyze/{id}`).
+Assuming `AUTH_ENABLED=false` locally (when `AUTH_ENABLED=true`, pass `-H "X-API-Key: <your-key>"` on every request):
 
-| Engine | Setup needed | Best for | Tradeoffs |
-| --- | --- | --- | --- |
-| **`rules`** | None (built-in) | Instant offline screening, zero cost, CI/demos, Indian Contract Act checks. | Keyword/regex matching only—does not understand unusual phrasing or paraphrased obligations. |
-| **`gemini`** | `GEMINI_API_KEY` (or `GOOGLE_API_KEY`) | Nuanced summaries, non-standard legal drafting, structured JSON output. | Uses external API quota (built-in RPM/TPM pacing and fallback model support). |
-| **`openai_compat`** | `OPENAI_COMPAT_BASE_URL` + `OPENAI_COMPAT_MODEL` | OpenAI, Groq, OpenRouter, or self-hosted **Ollama / vLLM** for private LLMs. | Schema adherence varies across smaller local models (retried automatically on validation errors). |
-| **`auto`** *(default)* | — | Picks `gemini` if a Gemini key is set, else `openai_compat` if configured, else `rules`. | Works immediately without secrets and upgrades automatically once a key is added. |
+```bash
+# 1. Upload a contract (.pdf, .docx, or .txt)
+CONTRACT_ID=$(curl -s -F "file=@samples/indian_msa.txt" \
+  http://localhost:8000/contracts/upload | python3 -c "import sys, json; print(json.load(sys.stdin)['contract_id'])")
 
-**Automatic per-section fallback (`FALLBACK_TO_RULES=true`):**
-If an LLM call fails mid-run (for example, free-tier daily quota runs out after 2 of 4 sections), the orchestrator runs `rules` for **only the failed section**, records `section_meta.<section>.engine = "rules"` so provenance stays accurate, adds a warning explaining why, and marks the run `partial`.
+# 2. Run a synchronous analysis from the Vendor's perspective using the offline rules engine
+curl -s -X POST \
+  "http://localhost:8000/analysis/analyze/${CONTRACT_ID}?engine=rules&perspective=the%20Vendor" | jq .
 
-**Using Ollama locally in 2 lines of `.env`:**
-```env
-ANALYZER=openai_compat
-OPENAI_COMPAT_BASE_URL=http://localhost:11434/v1
-OPENAI_COMPAT_MODEL=llama3.1:8b
+# 3. Or launch an async background job (202 Accepted) and stream progress over SSE
+curl -i -X POST "http://localhost:8000/analysis/${CONTRACT_ID}/jobs" \
+  -H "Content-Type: application/json" \
+  -d '{"types": ["clauses", "risks"], "perspective": "the Client", "engine": "rules"}'
+
+curl -N "http://localhost:8000/analysis/${CONTRACT_ID}/events"
+
+# 4. Inspect immutable run history and compare two runs side-by-side
+curl -s "http://localhost:8000/analysis/${CONTRACT_ID}/runs" | jq .
+curl -s "http://localhost:8000/analysis/${CONTRACT_ID}/compare?run_a=<RUN_A_ID>&run_b=<RUN_B_ID>" | jq .
+
+# 5. Export a lawyer-ready Markdown review brief
+curl -s "http://localhost:8000/analysis/${CONTRACT_ID}/export?format=markdown" -o review_brief.md
 ```
 
 ---
 
-## API reference
+## Analysis Engines
 
-All `/contracts/*` and `/analysis/*` routes require the `X-API-Key` header (unless `AUTH_ENABLED=false` for local experiments).
+| Engine | Requirement | How It Works |
+| :--- | :--- | :--- |
+| `rules` | None (offline) | Segments numbered clauses and evaluates YAML rule packs (`rules/core.yaml`, `rules/in.yaml`) with bounded regexes. Deterministic, sub-5ms, zero token cost. |
+| `gemini` | `GEMINI_API_KEY` or `GOOGLE_API_KEY` | Structured JSON decoding via `google-genai`, sliding-window RPM/TPM budgeting, exponential backoff with jitter, and optional `GEMINI_FALLBACK_MODEL`. |
+| `openai_compat` | `OPENAI_COMPAT_BASE_URL` + `OPENAI_COMPAT_MODEL` | Works with OpenAI, Groq, OpenRouter, Ollama, and vLLM. Supports `json_schema` mode with HTTP 400 fallback to `json_object`, plus per-request in-memory `X-LLM-API-Key` headers. |
+| `hybrid` | Any configured LLM engine | Runs `RulesEngine` once to produce structured statutory/commercial screening priors, passes them into the LLM inside sanitized `<rule_screening>` tags for contextual legal verification (e.g., statutory exceptions), and links `rule_id` provenance back onto confirmed findings. |
 
-### Health & operations
+When `ANALYZER=auto` (default), the server selects `gemini` → `openai_compat` → `rules` based on configured credentials. When `FALLBACK_TO_RULES=true`, any individual section that fails on an LLM engine degrades to `rules`, records its provenance in `section_meta`, and marks the overall status `partial`.
 
-| Method | Path | Description |
-| --- | --- | --- |
-| `GET` | `/` | App name, version, and link to `/docs`. |
-| `GET` | `/health` | Liveness probe (process is running; does not touch MongoDB). |
+---
+
+## API Reference
+
+### Contracts (`/contracts`)
+| Method | Endpoint | Description |
+| :--- | :--- | :--- |
+| `POST` | `/contracts/upload` | Upload `.pdf`, `.docx`, or `.txt`. Enforces size limits, magic-byte sniffing, XXE/zip-bomb checks, and per-owner SHA-256 deduplication. |
+| `GET` | `/contracts/` | Paginated contract list (`limit`, `offset`), newest first, scoped to caller's `owner_id`. |
+| `GET` | `/contracts/{contract_id}` | Fetch public contract metadata allowlist (raw text and disk paths are excluded). |
+| `DELETE` | `/contracts/{contract_id}` | Atomically fence and delete a contract, its materialized analysis, immutable run history, and any retained file (`409` if an analysis is active). |
+
+### Analysis (`/analysis`)
+| Method | Endpoint | Description |
+| :--- | :--- | :--- |
+| `POST` | `/analysis/analyze/{contract_id}` | Synchronous analysis (`types`, `perspective`, `engine`, optional `X-LLM-API-Key` header). |
+| `POST` | `/analysis/{contract_id}/jobs` | Start background analysis (`202 Accepted` with `Location` header, `409` on active lease, `503` at concurrency cap). |
+| `GET` | `/analysis/{contract_id}/status` | Current job state (`idle`, `in_progress`, `succeeded`, `failed`), last run metadata, and sanitized failure details. |
+| `GET` | `/analysis/{contract_id}/events` | Real-time Server-Sent Events (`text/event-stream`) stream of status transitions until terminal state. |
+| `GET` | `/analysis/{contract_id}` | Fetch saved materialized analysis with per-section `section_meta`, quote offsets, and PDF page numbers. |
+| `GET` | `/analysis/{contract_id}/runs` | Paginated immutable run history (`limit`, `offset`), newest first. |
+| `GET` | `/analysis/{contract_id}/compare` | Compare two runs (`run_a`, `run_b`) across extracted clauses, risk counts, severity breakdowns, rule IDs, and warnings. |
+| `GET` | `/analysis/{contract_id}/export` | Export saved analysis as a downloadable Markdown review brief (`format=markdown`) or JSON (`format=json`). |
+
+### Operations
+| Method | Endpoint | Description |
+| :--- | :--- | :--- |
+| `GET` | `/` | Service name, version, and OpenAPI docs link. |
+| `GET` | `/health` | Liveness probe (process health only; does not touch MongoDB). |
 | `GET` | `/ready` | Readiness probe (pings MongoDB; returns `503` if unreachable). |
-
-### Contracts
-
-| Method | Path | Description |
-| --- | --- | --- |
-| `POST` | `/contracts/upload` | Multipart upload (`file` field; `.pdf` or `.txt`, max 10 MB). Deduplicates identical files per API key via SHA-256. |
-| `GET` | `/contracts/?limit=20&offset=0` | Paginated list of your contracts, newest first (`limit`: 1–100). |
-| `GET` | `/contracts/{id}` | Public contract metadata (extracted text and file paths are omitted). |
-| `DELETE` | `/contracts/{id}` | Deletes the contract, its analysis, and any retained file (`409` if currently analyzing). |
-
-### Analysis
-
-| Method | Path | Description |
-| --- | --- | --- |
-| `POST` | `/analysis/{id}/jobs` | **Recommended.** Starts a background analysis and returns `202` with `Location` header. Body: `{"types": [...], "perspective": "...", "engine": "..."}`. Optional `X-LLM-API-Key` header for `openai_compat`. |
-| `GET` | `/analysis/{id}/status` | Current job state (`idle`, `in_progress`, `succeeded`, or `failed`), `last_run`, and sanitized `failure` details. |
-| `GET` | `/analysis/{id}` | Saved analysis including `section_meta` per section and post-hoc clause offsets (`char_start`, `char_end`, `page`). |
-| `POST` | `/analysis/analyze/{id}` | Blocking variant that waits for completion (`?types=risks&types=summary&perspective=...&engine=...`). |
+| `GET` | `/metrics` | Prometheus 0.0.4 exposition metrics (disable via `METRICS_ENABLED=false`). |
 
 ---
 
-## Architecture & engineering highlights
+## Benchmark & Evaluation (`scripts/evaluate.py`)
 
-```mermaid
-flowchart LR
-    C[Client] -->|X-API-Key| R[FastAPI Routes]
-    R --> CS[Contracts Service]
-    CS -->|extract text + PDF page spans| CR[Contracts Repo]
-    CR --> M[(MongoDB)]
-    R -->|POST /jobs -> 202| AS[Analysis Service]
-    AS -->|atomic $$NOW fenced lease| AR[Analysis Repo]
-    AR --> M
-    AS --> O[Orchestrator]
-    O --> REG[EngineRegistry]
-    REG --> RU[RulesEngine YAML]
-    REG --> G[GeminiEngine]
-    REG --> OA[OpenAICompatAnalyzer]
-    O -->|per-section fallback| RU
-    O -->|post-hoc char_start/end + page| AR
+`eval/benchmark.json` contains **18 CUAD-aligned and India-law contracts**, including adversarial cases: valid during-term non-competes, Section 27 sale-of-goodwill carve-outs, balanced three-member arbitration tribunals, clean mutual NDAs, and embedded prompt-injection payloads.
+
+Reproduce locally:
+
+```bash
+python -m scripts.evaluate --engines rules --dataset eval/benchmark.json
+# Or compare engines side-by-side when LLM credentials are configured:
+python -m scripts.evaluate --engines rules gemini hybrid --dataset eval/benchmark.json
 ```
 
-Key design decisions (detailed in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)):
+### Verified Offline Baseline (`rules` on `eval/benchmark.json`, 18 contracts)
 
-- **Thin routes, clean layers:** HTTP handlers in `app/routes/` only parse requests and map domain exceptions (`app/service/errors.py`) to status codes. Business logic lives in `app/service/` and MongoDB queries live in `app/repository/`.
-- **MongoDB fenced leases with server time (`$$NOW`):** Long-running analyses hold a 120-second lease in `analysis` renewed every 30 seconds, guarded by a monotonic `analysis_fence`. Every expiration check uses MongoDB's `$$NOW` so host clock drift cannot break exclusivity, and a stalled process cannot overwrite a newer run's results.
-- **Post-hoc evidence grounding:** LLM response schemas deliberately omit character offsets and page numbers so models do not fabricate citations. After generation, the orchestrator aligns each quote against the source text and PDF page spans to compute `char_start`, `char_end`, and `page`, warning if a quote looks paraphrased.
-- **Bounded-regex safety (ReDoS guard):** `rules/*.yaml` patterns are validated at load time to reject unbounded wildcards (`.*`, `.+`) and nested quantifiers, and rule matching runs inside `asyncio.to_thread` so CPU work does not block the async event loop or lease heartbeat.
-- **Hardened uploads & error hygiene:** Streaming + header body-size middleware, magic-byte content sniffing (`%PDF-` / binary-in-TXT checks), PDF page caps, atomic `(owner_id, sha256)` partial unique index deduplication, constant-time API-key comparison, and sanitized client-facing errors.
+| Clause Type | Precision | Recall | F1 |
+| :--- | ---: | ---: | ---: |
+| `payment` | 1.00 | 1.00 | 1.00 |
+| `termination` | 1.00 | 1.00 | 1.00 |
+| `confidentiality` | 1.00 | 0.92 | 0.96 |
+| `liability_indemnification` | 1.00 | 0.91 | 0.95 |
+| `force_majeure` | 1.00 | 1.00 | 1.00 |
+| `governing_law_jurisdiction` | 1.00 | 1.00 | 1.00 |
+| **Micro Average** | **1.00** | **0.97** | **0.99** |
+| **Macro F1** | — | — | **0.99** |
+| **Risk Rules (Micro)** | **0.84** | **0.97** | **0.90** |
 
-### Project layout
+| Engine | Quote Grounding | Adversarial Traps Passed | Avg Latency | p95 Latency | Tokens |
+| :--- | ---: | ---: | ---: | ---: | ---: |
+| `rules` | 100.0% (81/81) | 12/12 | 1.4 ms | 2.2 ms | 0 |
+
+*(Note: Latency figures were measured on local Linux hardware and will vary by host CPU.)*
+
+---
+
+## Configuration
+
+All runtime settings are validated at startup via Pydantic Settings (`app/config.py`). See `.env.example` for defaults.
+
+| Variable | Default | Description |
+| :--- | :--- | :--- |
+| `MONGODB_URI` | *(required)* | MongoDB connection string (`SecretStr`, masked in logs/reprs). |
+| `MONGODB_DB` | `mydb` | Target MongoDB database name. |
+| `AUTH_ENABLED` | `true` | Enforce `X-API-Key` auth and per-owner tenant scoping. Refuses to start if `true` with empty/short `API_KEYS`. |
+| `API_KEYS` | `None` | Comma-separated API keys (minimum 16 characters each). |
+| `ANALYZER` | `auto` | Default engine: `auto`, `rules`, `gemini`, `openai_compat`, or `hybrid`. |
+| `FALLBACK_TO_RULES` | `true` | Degrade failed LLM sections individually to `rules`. |
+| `GEMINI_API_KEY` / `GOOGLE_API_KEY` | `None` | Google Gemini API key. |
+| `GEMINI_MODEL` | `gemini-3.8-flash` | Primary Gemini model (with optional `GEMINI_FALLBACK_MODEL`). |
+| `GEMINI_RPM` / `GEMINI_TPM` | `5` / `250000` | Client-side sliding-window request and token budgets (`0` disables). |
+| `OPENAI_COMPAT_BASE_URL` | `None` | Base URL for OpenAI-compatible provider (e.g. `http://localhost:11434/v1`). |
+| `OPENAI_COMPAT_MODEL` | `None` | Model identifier for the OpenAI-compatible provider. |
+| `OPENAI_COMPAT_API_KEY` | `None` | Optional server-side bearer token (also overridable per request via `X-LLM-API-Key`). |
+| `OPENAI_COMPAT_RESPONSE_FORMAT` | `json_object` | `json_object` (broadest compatibility) or `json_schema` (auto-falls back to `json_object` on HTTP 400). |
+| `OPENAI_COMPAT_RPM` / `OPENAI_COMPAT_TPM` | `0` / `0` | Optional client-side rate limits for `openai_compat`. |
+| `RATE_LIMIT_PER_MINUTE` | `120` | General per-client request limit (`0` disables). |
+| `ANALYSIS_RATE_LIMIT_PER_HOUR` | `30` | Stricter per-client analysis limit (`0` disables). |
+| `MAX_CONCURRENT_JOBS` | `8` | Process-wide concurrent background job cap. |
+| `STORE_ORIGINAL_FILES` | `false` | Retain original uploaded files on disk after text extraction. |
+| `MAX_PDF_PAGES` / `MAX_CONTRACT_CHARS` | `500` / `2000000` | Document size bounds enforced on upload and analysis. |
+| `CORS_ORIGINS` | `None` | Optional comma-separated allowed CORS origins. |
+| `TRUST_PROXY_HEADERS` | `false` | Trust `X-Forwarded-For` for IP rate limiting behind a reverse proxy. |
+| `LOG_FORMAT` | `text` | `text` or `json` (one JSON log object per line with `request_id` and structured extra fields). |
+| `METRICS_ENABLED` | `true` | Expose Prometheus metrics at `GET /metrics`. |
+| `SSE_POLL_INTERVAL_SECONDS` | `0.5` | Poll interval for `GET /analysis/{contract_id}/events`. |
+
+---
+
+## Testing, Quality & CI
+
+GitHub Actions (`.github/workflows/ci.yml`) runs five automated jobs on every push and pull request:
+1. **Lint & Type-Check:** `ruff check app tests scripts` and `mypy`.
+2. **Test Matrix (Python 3.11 & 3.12):** Full `pytest` suite including real MongoDB 8.0 lease/index integration tests and an **85% minimum coverage gate**.
+3. **Secret-Free Rules Smoke Test:** Verifies the rules engine tests and CLI run cleanly without any LLM API keys.
+4. **Dependency Audit:** `pip-audit -r requirements.txt`.
+5. **Docker Build & Readiness Probe:** Builds the container image, starts MongoDB + API, and waits for `GET /ready` to return `200`.
+
+### Run Locally
+
+```bash
+# Lint & static type checking
+ruff check app tests scripts
+mypy
+
+# Full unit & API test suite with branch coverage
+pytest --cov=app --cov-report=term-missing
+
+# Real MongoDB 8.0 lease, fencing, and index integration tests (uses a disposable Docker container)
+bash tests/run_mongodb_integration.sh
+```
+
+---
+
+## Project Structure
 
 ```text
-app/
-  main.py            # FastAPI lifespan (config check, EngineRegistry, DB init, job shutdown)
-  config.py          # Typed pydantic-settings configuration
-  database.py        # PyMongo AsyncMongoClient, indexes, $$NOW lease helpers, startup recovery
-  security.py        # Constant-time X-API-Key auth and per-key owner scoping
-  ratelimit.py       # In-memory sliding-window rate limiter
-  middleware.py      # X-Request-ID propagation and streaming body-size guard
-  models.py          # Allowlisted public API request/response models
-  repository/        # MongoDB data-access layer (contracts.py, analysis.py)
-  routes/            # Thin HTTP routers (contracts.py, analysis.py)
-  service/
-    contracts_service.py  analysis_service.py  orchestrator.py  document_parser.py  prompt.py  schemas.py  errors.py
-    engines/         # AnalysisEngine protocol, EngineRegistry, RulesEngine, GeminiEngine, OpenAICompatAnalyzer
-rules/               # Versioned YAML rule packs (core.yaml, in.yaml)
-samples/             # Ready-to-run sample contracts (indian_msa.txt, mutual_nda.txt)
-eval/                # CUAD-aligned labelled evaluation dataset (cuad_sample.json)
-scripts/             # CLI runner (analyze_contract.py) and precision/recall evaluator (evaluate.py)
-tests/               # Unit, golden-file, ASGI API, multi-engine contract, and real-MongoDB integration tests
-docs/                # Architecture deep dive (ARCHITECTURE.md)
+vakeel-contract/
+├── app/
+│   ├── main.py                  # FastAPI lifespan, middleware stack, /health, /ready, /metrics
+│   ├── config.py                # Pydantic Settings validation & secret masking
+│   ├── database.py              # AsyncMongoClient, index guards, $$NOW lease expressions, recovery
+│   ├── security.py              # Constant-time API key auth & SHA-256 owner scoping
+│   ├── ratelimit.py             # Sliding-window per-owner / proxy-aware IP limiter
+│   ├── middleware.py            # X-Request-ID + latency metrics + streaming MaxBodySize guard
+│   ├── metrics.py               # Thread-safe Prometheus 0.0.4 registry
+│   ├── logging_config.py        # Text & structured JSON log formatters
+│   ├── models.py                # Public API allowlist & response schemas
+│   ├── routes/                  # Thin HTTP adapters (contracts, analysis, SSE, export, compare)
+│   ├── repository/              # MongoDB repositories (contracts, analysis, analysis_runs)
+│   └── service/
+│       ├── analysis_service.py  # Sync/async jobs, lease heartbeat, SSE streaming, diffing
+│       ├── contracts_service.py # Streaming upload, dedup, lease-fenced delete
+│       ├── document_parser.py   # PDF (with page offsets), DOCX (zip-bomb/XXE safe), TXT
+│       ├── orchestrator.py      # Concurrent section execution, quote verification, fallback
+│       ├── report_exporter.py   # Markdown legal review brief renderer
+│       ├── prompt.py            # Versioned prompts & delimiter sanitization
+│       ├── schemas.py           # Public vs. stripped LLM Pydantic schemas
+│       └── engines/             # RulesEngine, GeminiEngine, OpenAICompatAnalyzer, HybridEngine
+├── rules/                       # core.yaml & in.yaml (Indian Contract Act & Arbitration Act)
+├── eval/                        # cuad_sample.json & 18-contract benchmark.json
+├── samples/                     # indian_msa.txt & mutual_nda.txt
+├── scripts/                     # CLI analyzer & precision/recall/grounding evaluator
+├── docs/ARCHITECTURE.md         # System diagrams, fencing invariants, scaling guide
+├── tests/                       # Unit, API, regression, and MongoDB 8.0 integration suites
+├── Dockerfile
+├── docker-compose.yml
+└── .github/workflows/ci.yml
 ```
 
 ---
-
-## Evaluation & benchmarks
-
-`scripts/evaluate.py` measures per-`ClauseType` precision, recall, and F1 against `eval/cuad_sample.json` (6 CUAD-aligned synthetic contracts covering both present and absent clause types):
-
-```bash
-make eval                                         # offline rules baseline
-python -m scripts.evaluate --engines rules gemini # side-by-side comparison (needs GEMINI_API_KEY)
-```
-
-On the bundled 6-contract synthetic benchmark, the `rules` engine baseline achieves `1.00` micro precision/recall across the six clause types. Real-world legal documents with non-standard or implicit phrasing generally yield lower recall on keyword rules than on LLM engines—run `scripts/evaluate.py --dataset <your_file.json>` against your own labelled corpus to measure your specific domain.
-
----
-
-## Configuration reference
-
-Copy `.env.example` to `.env` to configure the server.
-
-| Variable | Default | Purpose |
-| --- | --- | --- |
-| `MONGODB_URI` | *required* | MongoDB connection string (`localhost` for host runs, `mongodb` inside Docker Compose). |
-| `MONGODB_DB` | `mydb` | Target MongoDB database name. |
-| `API_KEYS` | *required when auth is on* | Comma-separated client keys (at least 16 characters each). |
-| `AUTH_ENABLED` | `true` | Set `false` for throwaway local testing without `X-API-Key`. |
-| `ANALYZER` | `auto` | Default engine: `auto`, `rules`, `gemini`, or `openai_compat`. |
-| `FALLBACK_TO_RULES` | `true` | Fall back to `rules` per section if an LLM call fails. |
-| `GEMINI_API_KEY` | *optional* | Enables `gemini` (`GOOGLE_API_KEY` is also accepted). |
-| `GEMINI_MODEL` / `GEMINI_FALLBACK_MODEL` | `gemini-3.8-flash` / unset | Primary and quota-fallback Gemini models. |
-| `GEMINI_RPM` / `GEMINI_TPM` | `5` / `250000` | Client-side pacing (`0` disables). |
-| `OPENAI_COMPAT_BASE_URL` / `OPENAI_COMPAT_MODEL` | *optional* | Enables `openai_compat` (server-configured only to prevent SSRF). |
-| `OPENAI_COMPAT_API_KEY` | *optional* | Server API key for `openai_compat` (not needed for local Ollama/vLLM). |
-| `MAX_CONTRACT_CHARS` | `2000000` | Max extracted character count (`GEMINI_MAX_INPUT_CHARS` still accepted as an alias). |
-| `MAX_PDF_PAGES` | `500` | Rejects longer PDFs before extracting text. |
-| `MAX_CONCURRENT_JOBS` | `8` | Max concurrent background jobs in this process. |
-| `RATE_LIMIT_PER_MINUTE` / `ANALYSIS_RATE_LIMIT_PER_HOUR` | `120` / `30` | Per-key rate limits (`0` disables). |
-| `STORE_ORIGINAL_FILES` | `false` | Delete raw uploads right after text extraction unless set `true`. |
-| `LOG_FORMAT` | `text` | Set `json` for structured one-line JSON logs. |
-
----
-
-## Troubleshooting
-
-- **App refuses to start with `AUTH_ENABLED is true but API_KEYS is empty`:** Generate a key with `python -c "import secrets; print(secrets.token_urlsafe(32))"` and add `API_KEYS=<key>` to `.env` (or set `AUTH_ENABLED=false` for local experiments only).
-- **MongoDB connection timeout when running `uvicorn` locally:** Check `MONGODB_URI` in `.env`—use `localhost:27017` on your host machine (`mongodb:27017` only works inside Docker Compose's container network).
-- **Getting `422` saying `Analysis engine 'gemini' is not configured`:** Either set `GEMINI_API_KEY` in `.env`, or switch to `ANALYZER=rules` / `ANALYZER=auto`.
-- **`make` command not found on Windows:** Run the underlying commands directly (`pytest`, `ruff check app tests scripts`, `mypy`, `uvicorn app.main:app --reload`).
-- **Scanned image-only PDFs return `422 No extractable text`:** OCR is not currently included; use text-based PDFs or `.txt` files.
-
----
-
-## Development & testing
-
-```bash
-make install     # install runtime + dev dependencies
-make check       # ruff + mypy + pytest with 85% coverage gate (matches CI)
-make test        # fast unit & ASGI tests (in-memory MongoDB fakes)
-make integration # real MongoDB 8.0 lease & unique-index tests in a throwaway Docker container
-make demo        # offline rules analysis of samples/indian_msa.txt
-make eval        # precision/recall benchmark on eval/cuad_sample.json
-make audit       # pip-audit on pinned runtime dependencies
-```
-
----
-
-## Security, privacy & limits
-
-- **Per-key isolation:** API keys are compared in constant time and hashed into a one-way `owner_id`; foreign contract IDs return `404`.
-- **Data residency:** With `ANALYZER=rules` (or a self-hosted Ollama/vLLM `openai_compat` endpoint), contract text stays on your infrastructure. With `gemini` or hosted LLM providers, review the provider's data-use terms before sending confidential documents.
-- **Single-worker design:** Rate limits, Gemini pacing, and `MAX_CONCURRENT_JOBS` live in process memory. Keep one worker per container until those are moved to Redis and a durable worker queue (ARQ/Celery).
-- **Ephemeral LLM keys:** If a client sends `X-LLM-API-Key`, it is held in memory only for that request and is not logged or written to MongoDB.
-
-See [SECURITY.md](SECURITY.md) for reporting vulnerabilities and [CONTRIBUTING.md](CONTRIBUTING.md) if you want to add rules or engines.
 
 ## License
 
-[MIT](LICENSE)
+Released under the [MIT License](LICENSE).

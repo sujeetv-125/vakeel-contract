@@ -9,6 +9,7 @@ import time
 from collections.abc import Iterable, Sequence
 from datetime import datetime, timezone
 
+from app.metrics import metrics_registry
 from app.service.engines.base import AnalysisEngine, SectionResult
 from app.service.errors import ContractAnalysisError, InvalidContractInput
 from app.service.schemas import (
@@ -340,9 +341,21 @@ async def analyze_contract(
                         kind.value,
                         fb_exc,
                     )
+                    metrics_registry.record_analysis_section(
+                        engine=run_engine.name,
+                        section=kind.value,
+                        status="error",
+                        fallback=False,
+                    )
                     failures[kind.value] = primary_err
                     continue
             else:
+                metrics_registry.record_analysis_section(
+                    engine=run_engine.name,
+                    section=kind.value,
+                    status="error",
+                    fallback=False,
+                )
                 failures[kind.value] = primary_err
                 continue
         else:
@@ -350,6 +363,22 @@ async def analyze_contract(
             result_item = outcome
 
         assert result_item is not None
+        did_fallback = active_engine.name != run_engine.name
+        metrics_registry.record_analysis_section(
+            engine=active_engine.name,
+            section=kind.value,
+            status="ok",
+            fallback=did_fallback,
+        )
+        if result_item.usage is not None:
+            metrics_registry.record_tokens(
+                engine=active_engine.name,
+                model=result_item.model,
+                prompt_tokens=result_item.usage.prompt_tokens,
+                output_tokens=result_item.usage.output_tokens,
+                thought_tokens=result_item.usage.thought_tokens,
+            )
+
         succeeded += 1
         models_used.append(result_item.model)
         _add_usage(usage, result_item.usage)
