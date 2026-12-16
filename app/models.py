@@ -72,6 +72,7 @@ class AnalysisRunPublic(BaseModel):
     engine: Optional[str] = None
     engine_version: Optional[str] = None
     model: Optional[str] = None
+    perspective: Optional[str] = None
     analyzed_at: Optional[datetime] = None
     duration_seconds: Optional[float] = Field(default=None, ge=0)
     errors: dict[str, str] = Field(default_factory=dict)
@@ -87,6 +88,7 @@ class AnalysisPublic(BaseModel):
     engine: Optional[str] = None
     engine_version: Optional[str] = None
     model: Optional[str] = None
+    perspective: Optional[str] = None
     analyzed_at: Optional[datetime] = None
     duration_seconds: Optional[float] = Field(default=None, ge=0)
     general: Optional[GeneralAnalysis] = None
@@ -157,6 +159,7 @@ class AnalysisPublic(BaseModel):
                 engine=document.get("engine"),
                 engine_version=document.get("engine_version"),
                 model=document.get("model"),
+                perspective=document.get("perspective"),
                 analyzed_at=document.get("analyzed_at"),
                 duration_seconds=document.get("duration_seconds"),
                 errors=cls._errors(document.get("errors")),
@@ -178,6 +181,7 @@ class AnalysisPublic(BaseModel):
             engine=document.get("engine"),
             engine_version=document.get("engine_version"),
             model=document.get("model"),
+            perspective=document.get("perspective"),
             analyzed_at=document.get("analyzed_at"),
             duration_seconds=document.get("duration_seconds"),
             general=cls._section(GeneralAnalysis, document.get("general")),

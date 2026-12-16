@@ -108,16 +108,19 @@ def extract_document(
             if reader.is_encrypted:
                 raise DocumentParseError("Encrypted PDF files are not supported.")
 
-            if max_pages is not None and len(reader.pages) > max_pages:
+            page_count = len(reader.pages)
+            if max_pages is not None and page_count > max_pages:
                 raise DocumentParseError(
-                    f"The PDF has {len(reader.pages)} pages; the limit is {max_pages}."
+                    f"The PDF has {page_count} pages; the limit is {max_pages}."
                 )
 
             extracted_pages: list[tuple[int, str]] = []
             for page_number, page in enumerate(reader.pages, start=1):
                 page_text = page.extract_text()
                 if page_text:
-                    normalized = _normalize_page_text(page_text)
+                    # Strip leading/trailing newlines so joining pages with "\n\n"
+                    # can never produce 4+ newlines that shift orchestrator offsets.
+                    normalized = _normalize_page_text(page_text).strip("\n")
                     if normalized.strip():
                         extracted_pages.append((page_number, normalized))
         except PyPdfError as exc:
@@ -126,6 +129,11 @@ def extract_document(
             ) from exc
 
         if not extracted_pages:
+            if page_count > 0:
+                raise DocumentParseError(
+                    "No extractable text found in the document. "
+                    "If this is a scanned or image-only PDF, run OCR before uploading."
+                )
             raise DocumentParseError("No extractable text found in the document.")
 
         parts: list[str] = []

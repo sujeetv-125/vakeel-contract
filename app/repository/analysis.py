@@ -50,6 +50,15 @@ class AnalysisLease:
     had_results: bool = False
 
 
+@dataclass(frozen=True)
+class DeleteLock:
+    """Short-lived exclusive fence acquired before deleting a contract and its analysis."""
+
+    contract_id: str
+    run_id: str
+    fence: int
+
+
 def _claim_update_pipeline(run_id: str) -> list[dict[str, Any]]:
     """Build an atomic, server-time (``$$NOW``) lease acquisition pipeline."""
 
@@ -159,6 +168,89 @@ async def claim_lease(
     raise AnalysisConflictError("This contract is already being analyzed.")
 
 
+async def claim_delete_lock(contract_id: str) -> DeleteLock:
+    """Atomically acquire an exclusive fence before deleting a contract.
+
+    Prevents a concurrent ``claim_lease`` from starting an analysis between the
+    active-lease check and document deletion (eliminating the TOCTOU window).
+    """
+
+    analysis = get_analysis_collection()
+    run_id = f"delete-{uuid.uuid4().hex}"
+    claim_update = _claim_update_pipeline(run_id)
+
+    for _ in range(3):
+        try:
+            document = await analysis.find_one_and_update(
+                {"contract_id": contract_id},
+                claim_update,
+                upsert=True,
+                return_document=ReturnDocument.AFTER,
+            )
+        except DuplicateKeyError:
+            continue
+
+        if document is not None:
+            if document.get("analysis_run_id") != run_id:
+                raise AnalysisConflictError(
+                    "This contract is being analyzed; try again when it finishes."
+                )
+            return DeleteLock(
+                contract_id=contract_id,
+                run_id=run_id,
+                fence=int(document.get("analysis_fence") or 1),
+            )
+
+        active = await find_active_analysis_lock(analysis, contract_id)
+        if active is not None:
+            raise AnalysisConflictError(
+                "This contract is being analyzed; try again when it finishes."
+            )
+
+    raise AnalysisConflictError(
+        "This contract is being analyzed; try again when it finishes."
+    )
+
+
+async def delete_with_lock(lock: DeleteLock) -> bool:
+    """Delete the analysis document only while holding the matching delete fence."""
+
+    result = await get_analysis_collection().delete_one(
+        {
+            "contract_id": lock.contract_id,
+            "analysis_run_id": lock.run_id,
+            "analysis_fence": lock.fence,
+        }
+    )
+    return result.deleted_count > 0
+
+
+async def release_delete_lock(lock: DeleteLock) -> None:
+    """Best-effort rollback of a delete fence if contract deletion itself fails."""
+
+    try:
+        await get_analysis_collection().update_one(
+            {
+                "contract_id": lock.contract_id,
+                "analysis_run_id": lock.run_id,
+                "analysis_fence": lock.fence,
+            },
+            {
+                "$unset": {
+                    "analysis_run_id": "",
+                    "analysis_started_at": "",
+                    "analysis_lease_expires_at": "",
+                }
+            },
+        )
+    except PyMongoError:
+        logger.exception(
+            "contract=%s run=%s failed to roll back delete lock",
+            lock.contract_id,
+            lock.run_id,
+        )
+
+
 async def renew_lease_once(lease: AnalysisLease) -> bool:
     """Extend the authoritative lease in ``analysis``. Returns False if ownership was lost."""
 
@@ -262,6 +354,7 @@ def build_analysis_update(
 
     engine_name = document.get("engine") or "gemini"
     engine_version = document.get("engine_version") or document.get("prompt_version")
+    perspective = document.get("perspective")
 
     set_fields: dict[str, Any] = {
         "engine": engine_name,
@@ -280,6 +373,7 @@ def build_analysis_update(
             "engine": engine_name,
             "engine_version": engine_version,
             "model": document["model"],
+            "perspective": perspective,
             "analyzed_at": document["analyzed_at"],
             "duration_seconds": document["duration_seconds"],
             "errors": run_errors,
@@ -287,6 +381,10 @@ def build_analysis_update(
             "prompt_version": document.get("prompt_version"),
         },
     }
+    # Preserve stored risk perspective when a later partial run does not re-run risks.
+    if AnalysisType.RISKS in requested and document.get("risks") is not None:
+        set_fields["perspective"] = perspective
+
     unset_fields: dict[str, str] = {}
 
     raw_section_meta = document.get("section_meta") or {}
@@ -301,6 +399,7 @@ def build_analysis_update(
                 "model": document["model"],
                 "version": engine_version,
                 "analyzed_at": document["analyzed_at"],
+                "perspective": perspective if analysis_type is AnalysisType.RISKS else None,
             }
             set_fields[f"section_meta.{section}"] = meta
             unset_fields[f"errors.{section}"] = ""

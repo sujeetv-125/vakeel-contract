@@ -35,6 +35,13 @@ def _clean_text(text: str) -> str:
     return re.sub(r"\n{4,}", "\n\n\n", text).strip()
 
 
+def _normalize_perspective(perspective: str | None) -> str | None:
+    if not perspective:
+        return None
+    cleaned = " ".join(perspective.split())
+    return cleaned or None
+
+
 def _validate_input(
     contract_id: str,
     text_content: str,
@@ -219,6 +226,15 @@ def _safe_error_message(exc: BaseException) -> str:
     return "An unexpected error occurred during analysis."
 
 
+def _scoped_engine(engine: AnalysisEngine) -> AnalysisEngine:
+    """Return a per-run engine view when supported, avoiding cross-request state."""
+
+    for_run = getattr(engine, "for_run", None)
+    if callable(for_run):
+        return for_run()
+    return engine
+
+
 async def analyze_contract(
     contract_id: str,
     text_content: str,
@@ -244,9 +260,18 @@ async def analyze_contract(
     if not requested:
         raise InvalidContractInput("analysis_types must not be empty.")
 
+    normalized_perspective = _normalize_perspective(perspective)
+
     validate_text = getattr(engine, "validate_text", None)
     if callable(validate_text):
         validate_text(text)
+
+    run_engine = _scoped_engine(engine)
+    run_fallback = (
+        _scoped_engine(fallback_engine)
+        if fallback_engine is not None and fallback_engine.name != engine.name
+        else None
+    )
 
     started = time.monotonic()
     logger.info(
@@ -254,12 +279,12 @@ async def analyze_contract(
         contract_id,
         [t.value for t in requested],
         len(text),
-        engine.name,
-        engine.version,
+        run_engine.name,
+        run_engine.version,
     )
 
     outcomes = await asyncio.gather(
-        *(engine.run_section(kind, text, perspective) for kind in requested),
+        *(run_engine.run_section(kind, text, normalized_perspective) for kind in requested),
         return_exceptions=True,
     )
 
@@ -276,10 +301,8 @@ async def analyze_contract(
     succeeded = 0
     fell_back = False
 
-    can_fallback = fallback_engine is not None and fallback_engine.name != engine.name
-
     for kind, outcome in zip(requested, outcomes, strict=True):
-        active_engine = engine
+        active_engine = run_engine
         result_item: SectionResult | None = None
 
         if isinstance(outcome, BaseException):
@@ -287,31 +310,33 @@ async def analyze_contract(
             logger.error(
                 "contract=%s engine=%s analysis=%s failed: %s",
                 contract_id,
-                engine.name,
+                run_engine.name,
                 kind.value,
                 outcome,
             )
-            if can_fallback and fallback_engine is not None:
+            if run_fallback is not None:
                 try:
-                    result_item = await fallback_engine.run_section(kind, text, perspective)
-                    active_engine = fallback_engine
+                    result_item = await run_fallback.run_section(
+                        kind, text, normalized_perspective
+                    )
+                    active_engine = run_fallback
                     fell_back = True
                     warnings.append(
-                        f"Section '{kind.value}' fell back to {fallback_engine.name} "
-                        f"because {engine.name} failed: {primary_err}"
+                        f"Section '{kind.value}' fell back to {run_fallback.name} "
+                        f"because {run_engine.name} failed: {primary_err}"
                     )
                     logger.warning(
                         "contract=%s analysis=%s fell back from %s to %s",
                         contract_id,
                         kind.value,
-                        engine.name,
-                        fallback_engine.name,
+                        run_engine.name,
+                        run_fallback.name,
                     )
                 except Exception as fb_exc:  # noqa: BLE001 - preserve primary failure
                     logger.error(
                         "contract=%s fallback engine=%s analysis=%s also failed: %s",
                         contract_id,
-                        fallback_engine.name,
+                        run_fallback.name,
                         kind.value,
                         fb_exc,
                     )
@@ -336,6 +361,7 @@ async def analyze_contract(
             model=result_item.model,
             version=active_engine.version,
             analyzed_at=completed_at,
+            perspective=normalized_perspective if kind is AnalysisType.RISKS else None,
         )
 
         if kind is AnalysisType.GENERAL and isinstance(result_item.value, GeneralAnalysis):
@@ -361,12 +387,13 @@ async def analyze_contract(
 
     analysis = ContractAnalysis(
         contract_id=contract_id,
-        engine=engine.name,
-        engine_version=engine.version,
-        model=", ".join(dict.fromkeys(models_used)) or engine.name,
+        engine=run_engine.name,
+        engine_version=run_engine.version,
+        model=", ".join(dict.fromkeys(models_used)) or run_engine.name,
         status=status,
         analyzed_at=completed_at,
         duration_seconds=round(time.monotonic() - started, 2),
+        perspective=normalized_perspective,
         general=general,
         clauses=clauses,
         risks=risks,
@@ -374,13 +401,13 @@ async def analyze_contract(
         errors=failures,
         warnings=unique_warnings,
         usage=usage,
-        prompt_version=engine.version,
+        prompt_version=run_engine.version,
         section_meta=section_meta,
     )
     logger.info(
         "contract=%s done engine=%s status=%s seconds=%.1f tokens=%d",
         contract_id,
-        engine.name,
+        run_engine.name,
         analysis.status.value,
         analysis.duration_seconds,
         usage.total_tokens,

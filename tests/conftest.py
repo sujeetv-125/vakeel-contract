@@ -11,7 +11,7 @@ from bson import ObjectId
 import app.ratelimit as ratelimit_module
 import app.security as security_module
 from app import database
-from app.config import Settings
+from app.config import Settings, reset_settings_cache
 from app.database import ANALYSIS_INDEX_NAME, CONTRACTS_OWNER_SHA256_INDEX
 from app.main import app as fastapi_app
 from app.ratelimit import reset_rate_limits
@@ -23,6 +23,19 @@ from tests.fakes import FakeCollection
 
 API_KEY_A = "test-key-a-0123456789abcdef"
 API_KEY_B = "test-key-b-0123456789abcdef"
+
+
+@pytest.fixture(autouse=True)
+def _hermetic_env(monkeypatch):
+    """Prevent a developer's local .env or shell auth vars from leaking into tests."""
+
+    monkeypatch.setitem(Settings.model_config, "env_file", None)
+    monkeypatch.setenv("MONGODB_URI", "mongodb://localhost:27017")
+    monkeypatch.setenv("AUTH_ENABLED", "false")
+    monkeypatch.delenv("API_KEYS", raising=False)
+    reset_settings_cache()
+    yield
+    reset_settings_cache()
 
 
 def build_settings(**overrides) -> Settings:
