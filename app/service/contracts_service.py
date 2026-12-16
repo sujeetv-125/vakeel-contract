@@ -11,6 +11,7 @@ import uuid
 
 from bson import ObjectId
 from pymongo.errors import DuplicateKeyError, PyMongoError
+from app.repository import analysis_runs as analysis_runs_repo
 from starlette.concurrency import run_in_threadpool
 
 from app.config import (
@@ -128,7 +129,7 @@ def _clean_filename(raw_filename: str | None) -> str:
 def _validated_extension(filename: str) -> str:
     extension = Path(filename).suffix.lower()
     if extension not in {ext.lower() for ext in ALLOWED_EXTENSIONS}:
-        raise UploadValidationError("Only PDF and TXT files are allowed.")
+        raise UploadValidationError("Only PDF ,DOCX and TXT files are allowed.")
     return extension
 
 
@@ -360,6 +361,7 @@ async def delete_contract(
         await contracts_repo.delete_by_id(oid)
         contract_deleted = True
         await analysis_repo.delete_with_lock(delete_lock)
+        await analysis_runs_repo.delete_by_contract_id(canonical_id)
     except PyMongoError as exc:
         if delete_lock is not None and not contract_deleted:
             await analysis_repo.release_delete_lock(delete_lock)

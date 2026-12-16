@@ -11,11 +11,16 @@ from pymongo.errors import PyMongoError
 
 from app.config import get_settings
 from app.models import (
+    AnalysisComparisonResponse,
     AnalysisJobAccepted,
     AnalysisPublic,
+    AnalysisRunHistoryResponse,
+    AnalysisRunRecordPublic,
     AnalysisStatusPublic,
+    SeverityCounts,
 )
 from app.repository import analysis as analysis_repo
+from app.repository import analysis_runs as analysis_runs_repo
 from app.repository import contracts as contracts_repo
 from app.repository.analysis import AnalysisLease
 from app.service.contracts_service import parse_contract_id
@@ -398,3 +403,141 @@ async def get_analysis(
         raise AnalysisNotFoundError("No analysis found for this contract.")
 
     return AnalysisPublic.from_document(document)
+
+def _to_run_record(document: dict[str, Any]) -> AnalysisRunRecordPublic:
+    return AnalysisRunRecordPublic.model_validate(
+        {
+            "run_id": str(document.get("run_id") or ""),
+            "requested_sections": document.get("requested_sections") or [],
+            "status": document.get("status"),
+            "engine": document.get("engine"),
+            "engine_version": document.get("engine_version"),
+            "model": document.get("model"),
+            "perspective": document.get("perspective"),
+            "analyzed_at": document.get("analyzed_at"),
+            "duration_seconds": document.get("duration_seconds"),
+            "errors": AnalysisPublic._errors(document.get("errors")),
+            "usage": document.get("usage") or {},
+            "prompt_version": document.get("prompt_version"),
+        }
+    )
+
+
+def _clause_types_in_snapshot(doc: dict[str, Any]) -> set[str]:
+    clauses_block = doc.get("clauses")
+    if not isinstance(clauses_block, dict):
+        return set()
+    items = clauses_block.get("clauses") or []
+    return {
+        str(item["clause_type"])
+        for item in items
+        if isinstance(item, dict) and item.get("clause_type")
+    }
+
+
+def _risk_summary_in_snapshot(
+    doc: dict[str, Any],
+) -> tuple[str | None, int, SeverityCounts, set[str]]:
+    risks_block = doc.get("risks")
+    if not isinstance(risks_block, dict):
+        return None, 0, SeverityCounts(), set()
+    items = [item for item in (risks_block.get("risks") or []) if isinstance(item, dict)]
+    counts = {"critical": 0, "high": 0, "medium": 0, "low": 0}
+    rule_ids: set[str] = set()
+    for item in items:
+        sev = str(item.get("severity") or "").lower()
+        if sev in counts:
+            counts[sev] += 1
+        rule_id = item.get("rule_id")
+        if isinstance(rule_id, str) and rule_id:
+            rule_ids.add(rule_id)
+    overall = risks_block.get("overall_risk_level")
+    return (
+        str(overall) if overall is not None else None,
+        len(items),
+        SeverityCounts(**counts),
+        rule_ids,
+    )
+
+
+async def list_analysis_runs(
+    contract_id: str,
+    *,
+    owner_id: str | None = None,
+    limit: int = 20,
+    offset: int = 0,
+) -> AnalysisRunHistoryResponse:
+    oid = parse_contract_id(contract_id)
+    canonical_id = str(oid)
+
+    try:
+        if not await contracts_repo.exists_for_owner(oid, owner_id):
+            raise ContractNotFoundError("Contract not found.")
+        documents, total = await analysis_runs_repo.list_runs(
+            canonical_id,
+            limit=limit,
+            offset=offset,
+        )
+    except (PyMongoError, RuntimeError) as exc:
+        logger.error("Failed to list analysis runs: %s", exc.__class__.__name__)
+        raise DatabaseUnavailableError("The analysis service is temporarily unavailable.") from exc
+
+    return AnalysisRunHistoryResponse(
+        contract_id=canonical_id,
+        runs=[_to_run_record(doc) for doc in documents],
+        total=total,
+        limit=limit,
+        offset=offset,
+    )
+
+
+async def compare_analysis_runs(
+    contract_id: str,
+    run_a_id: str,
+    run_b_id: str,
+    *,
+    owner_id: str | None = None,
+) -> AnalysisComparisonResponse:
+    oid = parse_contract_id(contract_id)
+    canonical_id = str(oid)
+
+    try:
+        if not await contracts_repo.exists_for_owner(oid, owner_id):
+            raise ContractNotFoundError("Contract not found.")
+        doc_a = await analysis_runs_repo.find_run(canonical_id, run_a_id)
+        doc_b = await analysis_runs_repo.find_run(canonical_id, run_b_id)
+    except (PyMongoError, RuntimeError) as exc:
+        logger.error("Failed to compare analysis runs: %s", exc.__class__.__name__)
+        raise DatabaseUnavailableError("The analysis service is temporarily unavailable.") from exc
+
+    if doc_a is None:
+        raise AnalysisNotFoundError(f"Analysis run '{run_a_id}' not found for this contract.")
+    if doc_b is None:
+        raise AnalysisNotFoundError(f"Analysis run '{run_b_id}' not found for this contract.")
+
+    clauses_a = _clause_types_in_snapshot(doc_a)
+    clauses_b = _clause_types_in_snapshot(doc_b)
+    overall_a, risk_count_a, sev_a, rules_a = _risk_summary_in_snapshot(doc_a)
+    overall_b, risk_count_b, sev_b, rules_b = _risk_summary_in_snapshot(doc_b)
+    warnings_a = {str(w) for w in (doc_a.get("warnings") or [])}
+    warnings_b = {str(w) for w in (doc_b.get("warnings") or [])}
+
+    return AnalysisComparisonResponse(
+        contract_id=canonical_id,
+        run_a=_to_run_record(doc_a),
+        run_b=_to_run_record(doc_b),
+        overall_risk_level_a=overall_a,
+        overall_risk_level_b=overall_b,
+        clauses_in_both=sorted(clauses_a & clauses_b),
+        clauses_only_in_a=sorted(clauses_a - clauses_b),
+        clauses_only_in_b=sorted(clauses_b - clauses_a),
+        risk_count_a=risk_count_a,
+        risk_count_b=risk_count_b,
+        severity_counts_a=sev_a,
+        severity_counts_b=sev_b,
+        risk_rules_in_both=sorted(rules_a & rules_b),
+        risk_rules_only_in_a=sorted(rules_a - rules_b),
+        risk_rules_only_in_b=sorted(rules_b - rules_a),
+        warnings_only_in_a=sorted(warnings_a - warnings_b),
+        warnings_only_in_b=sorted(warnings_b - warnings_a),
+    )

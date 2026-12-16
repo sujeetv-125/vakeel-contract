@@ -13,6 +13,7 @@ import app.security as security_module
 from app import database
 from app.config import Settings, reset_settings_cache
 from app.database import ANALYSIS_INDEX_NAME, CONTRACTS_OWNER_SHA256_INDEX
+from app.database import ANALYSIS_RUNS_RUN_ID_INDEX
 from app.main import app as fastapi_app
 from app.ratelimit import reset_rate_limits
 from app.routes import analysis as analysis_routes
@@ -89,9 +90,20 @@ def db(monkeypatch):
             ANALYSIS_INDEX_NAME: {"key": [("contract_id", 1)], "unique": True},
         }
     )
+    analysis_runs = FakeCollection(
+        index_information={
+            "_id_": {"key": [("_id", 1)]},
+            ANALYSIS_RUNS_RUN_ID_INDEX: {"key": [("run_id", 1)], "unique": True},
+        }
+    )
     monkeypatch.setattr(database, "contracts_collection", contracts)
     monkeypatch.setattr(database, "analysis_collection", analysis)
-    return SimpleNamespace(contracts=contracts, analysis=analysis)
+    monkeypatch.setattr(database, "analysis_runs_collection", analysis_runs)
+    return SimpleNamespace(
+        contracts=contracts,
+        analysis=analysis,
+        analysis_runs=analysis_runs,
+    )
 
 
 @pytest.fixture

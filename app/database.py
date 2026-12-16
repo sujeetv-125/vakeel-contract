@@ -22,8 +22,11 @@ db = None
 
 contracts_collection: AsyncCollection | None = None
 analysis_collection: AsyncCollection | None = None
+analysis_runs_collection: AsyncCollection | None = None
 
 ANALYSIS_INDEX_NAME = "analysis_contract_id_unique"
+ANALYSIS_RUNS_RUN_ID_INDEX = "analysis_runs_run_id_unique"
+ANALYSIS_RUNS_CONTRACT_TIME_INDEX = "analysis_runs_contract_analyzed_at"
 CONTRACTS_CREATED_AT_INDEX = "contracts_created_at"
 CONTRACTS_SHA256_INDEX = "contracts_sha256"
 CONTRACTS_OWNER_CREATED_AT_INDEX = "contracts_owner_created_at"
@@ -139,10 +142,34 @@ def get_analysis_collection() -> AsyncCollection:
     return analysis_collection
 
 
+def get_analysis_runs_collection() -> AsyncCollection:
+    if analysis_runs_collection is None:
+        raise RuntimeError("Database is not initialized.")
+    return analysis_runs_collection
+
+
+def get_analysis_runs_collection_optional() -> AsyncCollection | None:
+    return analysis_runs_collection
+
+
+async def ensure_analysis_runs_indexes(analysis_runs: AsyncCollection) -> None:
+    """Create indexes for the immutable ``analysis_runs`` audit history collection."""
+
+    await analysis_runs.create_index(
+        [("run_id", ASCENDING)],
+        unique=True,
+        name=ANALYSIS_RUNS_RUN_ID_INDEX,
+    )
+    await analysis_runs.create_index(
+        [("contract_id", ASCENDING), ("analyzed_at", DESCENDING)],
+        name=ANALYSIS_RUNS_CONTRACT_TIME_INDEX,
+    )
+
+
 async def init_db() -> None:
     """Validate settings, connect to MongoDB and prepare indexes/locks."""
 
-    global client, db, contracts_collection, analysis_collection
+    global client, db, contracts_collection, analysis_collection, analysis_runs_collection
 
     settings = get_settings()
 
@@ -172,6 +199,9 @@ async def init_db() -> None:
                 "merged automatically."
             )
 
+        analysis_runs = database["analysis_runs"]
+        await ensure_analysis_runs_indexes(analysis_runs)
+
         id_report = await preflight_analysis_contract_ids(analysis)
         if id_report.non_canonical or id_report.missing_or_invalid:
             logger.warning(
@@ -194,6 +224,7 @@ async def init_db() -> None:
     db = database
     contracts_collection = contracts
     analysis_collection = analysis
+    analysis_runs_collection = analysis_runs
 
     logger.info(
         "MongoDB connected: unique_analysis_index=%s duplicate_contract_ids=%d "
@@ -220,7 +251,7 @@ async def ping_db() -> bool:
 async def close_db() -> None:
     """Close the MongoDB client."""
 
-    global client, db, contracts_collection, analysis_collection
+    global client, db, contracts_collection, analysis_collection, analysis_runs_collection
 
     if client is not None:
         await client.close()
@@ -229,6 +260,7 @@ async def close_db() -> None:
     db = None
     contracts_collection = None
     analysis_collection = None
+    analysis_runs_collection = None
 
 
 def _single_field_index(info: dict[str, Any], column: str) -> bool:

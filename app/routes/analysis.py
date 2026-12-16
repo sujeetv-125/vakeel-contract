@@ -8,9 +8,11 @@ from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request, R
 
 from app.config import get_settings
 from app.models import (
+    AnalysisComparisonResponse,
     AnalysisJobAccepted,
     AnalysisJobRequest,
     AnalysisPublic,
+    AnalysisRunHistoryResponse,
     AnalysisStatusPublic,
 )
 from app.ratelimit import limit_analysis, limit_requests
@@ -200,6 +202,55 @@ async def get_analysis_status(
     except (
         InvalidContractIdError,
         ContractNotFoundError,
+        DatabaseUnavailableError,
+    ) as exc:
+        raise _to_http_error(exc) from exc
+
+
+@router.get("/{contract_id}/runs", response_model=AnalysisRunHistoryResponse)
+async def list_analysis_runs(
+    contract_id: str,
+    owner_id: OwnerId = None,
+    limit: Annotated[int, Query(ge=1, le=100, description="Page size")] = 20,
+    offset: Annotated[int, Query(ge=0, description="Runs to skip")] = 0,
+) -> AnalysisRunHistoryResponse:
+    """List immutable historical analysis runs for a contract, newest first."""
+
+    try:
+        return await analysis_service.list_analysis_runs(
+            contract_id,
+            owner_id=owner_id,
+            limit=limit,
+            offset=offset,
+        )
+    except (
+        InvalidContractIdError,
+        ContractNotFoundError,
+        DatabaseUnavailableError,
+    ) as exc:
+        raise _to_http_error(exc) from exc
+
+
+@router.get("/{contract_id}/compare", response_model=AnalysisComparisonResponse)
+async def compare_analysis_runs(
+    contract_id: str,
+    run_a: Annotated[str, Query(min_length=1, description="First run_id to compare")],
+    run_b: Annotated[str, Query(min_length=1, description="Second run_id to compare")],
+    owner_id: OwnerId = None,
+) -> AnalysisComparisonResponse:
+    """Compare two historical analysis runs (e.g. different engines or perspectives)."""
+
+    try:
+        return await analysis_service.compare_analysis_runs(
+            contract_id,
+            run_a,
+            run_b,
+            owner_id=owner_id,
+        )
+    except (
+        InvalidContractIdError,
+        ContractNotFoundError,
+        AnalysisNotFoundError,
         DatabaseUnavailableError,
     ) as exc:
         raise _to_http_error(exc) from exc

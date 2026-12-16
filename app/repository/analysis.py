@@ -20,6 +20,7 @@ from app.database import (
     stale_lease_expression,
 )
 from app.repository import contracts as contracts_repo
+from app.repository import analysis_runs as analysis_runs_repo
 from app.service.errors import (
     AnalysisConflictError,
     AnalysisLeaseLost,
@@ -451,6 +452,13 @@ async def save_analysis(
         raise AnalysisLeaseLost(
             "The analysis lease was lost before the results could be saved."
         )
+    await analysis_runs_repo.record_run(
+        run_id=lease.run_id,
+        fence=lease.fence,
+        contract_id=lease.contract_id,
+        result=result,
+        requested=requested,
+    )
 
     return document
 

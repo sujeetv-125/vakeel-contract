@@ -284,3 +284,45 @@ class AnalysisJobAccepted(BaseModel):
     requested_sections: list[AnalysisType]
     status_url: str
     result_url: str
+
+class AnalysisRunRecordPublic(AnalysisRunPublic):
+    """Immutable run entry returned by ``GET /analysis/{contract_id}/runs``."""
+
+    run_id: str
+
+
+class AnalysisRunHistoryResponse(BaseModel):
+    contract_id: str
+    runs: list[AnalysisRunRecordPublic]
+    total: int = Field(default=0, ge=0)
+    limit: int = Field(default=0, ge=0)
+    offset: int = Field(default=0, ge=0)
+
+
+class SeverityCounts(BaseModel):
+    critical: int = 0
+    high: int = 0
+    medium: int = 0
+    low: int = 0
+
+
+class AnalysisComparisonResponse(BaseModel):
+    """Structured diff between two immutable runs for the same contract."""
+
+    contract_id: str
+    run_a: AnalysisRunRecordPublic
+    run_b: AnalysisRunRecordPublic
+    overall_risk_level_a: Optional[str] = None
+    overall_risk_level_b: Optional[str] = None
+    clauses_in_both: list[str] = Field(default_factory=list)
+    clauses_only_in_a: list[str] = Field(default_factory=list)
+    clauses_only_in_b: list[str] = Field(default_factory=list)
+    risk_count_a: int = 0
+    risk_count_b: int = 0
+    severity_counts_a: SeverityCounts = Field(default_factory=SeverityCounts)
+    severity_counts_b: SeverityCounts = Field(default_factory=SeverityCounts)
+    risk_rules_in_both: list[str] = Field(default_factory=list)
+    risk_rules_only_in_a: list[str] = Field(default_factory=list)
+    risk_rules_only_in_b: list[str] = Field(default_factory=list)
+    warnings_only_in_a: list[str] = Field(default_factory=list)
+    warnings_only_in_b: list[str] = Field(default_factory=list)

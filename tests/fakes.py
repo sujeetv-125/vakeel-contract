@@ -612,6 +612,17 @@ class FakeCollection:
                     return FakeDeleteResult(1)
         return FakeDeleteResult(0)
 
+    async def delete_many(self, query: dict):
+        async with self._lock:
+            now = self._now()
+            before = len(self.documents)
+            self.documents = [
+                document
+                for document in self.documents
+                if not _matches(document, query, now)
+            ]
+            return FakeDeleteResult(before - len(self.documents))
+
     async def count_documents(self, query: dict) -> int:
         async with self._lock:
             now = self._now()
