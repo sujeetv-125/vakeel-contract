@@ -55,6 +55,8 @@ _SEVERITY_UPGRADE: dict[Severity, Severity] = {
     Severity.CRITICAL: Severity.CRITICAL,
 }
 
+_SINGLE_NEWLINE_RE = re.compile(r"(?<!\n)\n(?!\n)")
+
 # Bounded patterns for metadata extraction (no unbounded .* / .+)
 _CONTRACT_TYPE_SCORES: tuple[tuple[str, tuple[re.Pattern[str], ...]], ...] = (
     (
@@ -111,6 +113,41 @@ _CONTRACT_TYPE_SCORES: tuple[tuple[str, tuple[re.Pattern[str], ...]], ...] = (
     ),
 )
 
+_KNOWN_PARTY_ROLES: frozenset[str] = frozenset(
+    {
+        "agent",
+        "buyer",
+        "client",
+        "company",
+        "consultant",
+        "contractor",
+        "controller",
+        "customer",
+        "disclosing party",
+        "distributor",
+        "employee",
+        "employer",
+        "first party",
+        "landlord",
+        "lessee",
+        "lessor",
+        "licensee",
+        "licensor",
+        "partner",
+        "principal",
+        "processor",
+        "provider",
+        "purchaser",
+        "receiving party",
+        "second party",
+        "seller",
+        "service provider",
+        "supplier",
+        "tenant",
+        "vendor",
+    }
+)
+
 _BETWEEN_PARTIES_RE = re.compile(
     r"\bbetween\s+(?P<first>[A-Z][A-Za-z0-9&.,'()\- ]{1,80}?)"
     r"(?:\s*\([^)]{0,60}\))?\s+and\s+"
@@ -120,10 +157,25 @@ _BETWEEN_PARTIES_RE = re.compile(
 
 _ROLE_PARENS_RE = re.compile(
     r"\((?:hereinafter\s+referred\s+to\s+as\s+)?(?:the\s+)?[\"'\u201c](?P<role>[A-Za-z ]{2,30})[\"'\u201d]\)",
+    re.IGNORECASE,
 )
 
 _PARTY_BOUNDARY_RE = re.compile(
-    r"(?:\bbetween\s+|\bwith\s+|\bamong\s+|\)\s+and\s+|,\s+and\s+|[\n;:])",
+    r"(?:\bby\s+and\s+between\s*:?\s*|\bbetween\s*:?\s*|\bamong\s*:?\s*|\)\s*,?\s*and\s+|;\s*and\s+|[\n;:])",
+    re.IGNORECASE,
+)
+
+_PARTY_DESCRIPTOR_RE = re.compile(
+    r",\s*(?:"
+    r"(?:a|an)\s+(?:company|corporation|limited\s+liability|partnership|firm|entity|individual|indian|private|public|delaware|body\s+corporate)"
+    r"|having\s+its\b"
+    r"|with\s+(?:its|principal|registered)\b"
+    r"|incorporated\s+under\b"
+    r"|registered\s+(?:under|at|office)\b"
+    r"|residing\s+at\b"
+    r"|located\s+at\b"
+    r"|carrying\s+on\b"
+    r")\b",
     re.IGNORECASE,
 )
 
@@ -199,6 +251,12 @@ class _AnalysisBundle:
     active_packs: tuple[str, ...]
 
 
+def _flatten_line_wraps(text: str) -> str:
+    """Replace visual single-newline PDF wraps with spaces (1:1 character-index preserving)."""
+
+    return _SINGLE_NEWLINE_RE.sub(" ", text)
+
+
 def _excerpt_for_segment(
     segment: ContractSegment,
     match_start_rel: int,
@@ -238,18 +296,23 @@ def _perspective_tokens(perspective: str | None) -> set[str]:
 
 
 def _clean_party_name(raw: str) -> str:
+    desc = _PARTY_DESCRIPTOR_RE.search(raw)
+    if desc is not None:
+        raw = raw[: desc.start()]
     cleaned = re.sub(r"\s+", " ", raw).strip(" ,;:-")
     return cleaned[:80]
 
 
 def _extract_parties(text: str) -> list[Party]:
-    head = text[:3_000]
+    head = _flatten_line_wraps(text[:4_000])
     parties: list[Party] = []
     seen_names: set[str] = set()
 
     for match in _ROLE_PARENS_RE.finditer(head):
         role = re.sub(r"\s+", " ", match.group("role")).strip()
-        window = head[max(0, match.start() - 90) : match.start()]
+        if role.casefold() not in _KNOWN_PARTY_ROLES:
+            continue
+        window = head[max(0, match.start() - 320) : match.start()]
         boundaries = list(_PARTY_BOUNDARY_RE.finditer(window))
         candidate = window[boundaries[-1].end() :] if boundaries else window
         name = _clean_party_name(candidate)
@@ -274,7 +337,7 @@ def _extract_parties(text: str) -> list[Party]:
 
 
 def _detect_contract_type(text: str) -> str:
-    head = text[:4_000]
+    head = _flatten_line_wraps(text[:4_000])
     best_label = "Commercial Agreement"
     best_score = 0
     for label, patterns in _CONTRACT_TYPE_SCORES:
@@ -286,7 +349,7 @@ def _detect_contract_type(text: str) -> str:
 
 
 def _extract_effective_date(text: str) -> str | None:
-    match = _EFFECTIVE_DATE_RE.search(text[:3_000])
+    match = _EFFECTIVE_DATE_RE.search(_flatten_line_wraps(text[:3_000]))
     if not match:
         return None
     return re.sub(r"\s+", " ", match.group("date")).strip()
@@ -297,12 +360,13 @@ def _extract_key_terms(segments: list[ContractSegment]) -> list[KeyTerm]:
     seen: set[tuple[str, str]] = set()
 
     for segment in segments:
+        flat = _flatten_line_wraps(segment.text)
         for label, pattern in (
             ("Contract duration", _TERM_RE),
             ("Notice period", _NOTICE_RE),
             ("Payment / monetary figure", _AMOUNT_RE),
         ):
-            match = pattern.search(segment.text)
+            match = pattern.search(flat)
             if not match:
                 continue
             value = re.sub(r"\s+", " ", match.group("value")).strip()
@@ -326,7 +390,8 @@ def _extract_key_terms(segments: list[ContractSegment]) -> list[KeyTerm]:
 def _extract_obligations(segments: list[ContractSegment]) -> list[PartyObligations]:
     by_party: dict[str, list[str]] = {}
     for segment in segments:
-        for match in _OBLIGATION_RE.finditer(segment.text):
+        flat = _flatten_line_wraps(segment.text)
+        for match in _OBLIGATION_RE.finditer(flat):
             party = re.sub(r"^(?:the\s+)", "", match.group("party"), flags=re.IGNORECASE).strip()
             duty = re.sub(r"\s+", " ", match.group("duty")).strip()
             duties = by_party.setdefault(party, [])
@@ -417,6 +482,7 @@ class RulesEngine:
 
     def _scan(self, text: str, perspective: str | None) -> _AnalysisBundle:
         segments = segment_contract(text)
+        flat_segments = [(segment, _flatten_line_wraps(segment.text)) for segment in segments]
         active_packs = tuple(
             pack.pack for pack in self._rule_set.packs if pack.applies_to(text)
         )
@@ -430,14 +496,14 @@ class RulesEngine:
         seen_clause_seg: set[tuple[ClauseType, int]] = set()
         found_clause_types: set[ClauseType] = set()
 
-        for segment in segments:
+        for segment, flat_text in flat_segments:
             for rule in clause_rules:
                 clause_type = rule.spec.clause_type
                 assert clause_type is not None
                 if (clause_type, segment.start) in seen_clause_seg:
                     continue
                 for pattern in rule.patterns:
-                    match = pattern.search(segment.text)
+                    match = pattern.search(flat_text)
                     if match is not None:
                         seen_clause_seg.add((clause_type, segment.start))
                         found_clause_types.add(clause_type)
@@ -460,12 +526,12 @@ class RulesEngine:
         risk_hits: list[RiskHit] = []
         seen_risk_seg: set[tuple[str, int]] = set()
 
-        for segment in segments:
+        for segment, flat_text in flat_segments:
             for rule in risk_rules:
                 if (rule.id, segment.start) in seen_risk_seg:
                     continue
                 for pattern in rule.patterns:
-                    match = pattern.search(segment.text)
+                    match = pattern.search(flat_text)
                     if match is not None:
                         seen_risk_seg.add((rule.id, segment.start))
                         severity = rule.spec.severity
@@ -496,8 +562,8 @@ class RulesEngine:
                 is_missing = req_type not in found_clause_types
             elif rule.patterns:
                 is_missing = not any(
-                    pattern.search(seg.text) is not None
-                    for seg in segments
+                    pattern.search(flat_text) is not None
+                    for _, flat_text in flat_segments
                     for pattern in rule.patterns
                 )
             if not is_missing:

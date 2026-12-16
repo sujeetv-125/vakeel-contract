@@ -31,10 +31,40 @@ _MAX_DOCX_XML_BYTES = 50 * 1024 * 1024  # 50 MB uncompressed XML cap (zip-bomb g
 _MAX_DOCX_COMPRESSION_RATIO = 100.0
 _WORD_NS = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
 
+_STANDALONE_PAGE_NUM_RE = re.compile(
+    r"^\s*[-–—]?\s*(?:page\s+)?\d{1,4}(?:\s*(?:of|/)\s*\d{1,4})?\s*[-–—]?\s*$",
+    re.IGNORECASE,
+)
+_RUNNING_PAGE_FOOTER_RE = re.compile(
+    r"^[^\n]{0,160}\bpage\s+\d{1,4}\s+of\s+\d{1,4}\s*$",
+    re.IGNORECASE,
+)
+
 
 def _normalize_page_text(raw: str) -> str:
     cleaned = raw.replace("\x00", "").replace("\r\n", "\n").replace("\r", "\n")
     return re.sub(r"\n{4,}", "\n\n\n", cleaned)
+
+
+def _is_page_artifact_line(line: str) -> bool:
+    stripped = line.strip()
+    if not stripped:
+        return False
+    return bool(
+        _STANDALONE_PAGE_NUM_RE.match(stripped)
+        or _RUNNING_PAGE_FOOTER_RE.match(stripped)
+    )
+
+
+def _strip_page_artifacts(page_text: str) -> str:
+    """Remove standalone page numbers and running ``Page X of Y`` lines at page edges."""
+
+    lines = page_text.split("\n")
+    while lines and (not lines[0].strip() or _is_page_artifact_line(lines[0])):
+        lines.pop(0)
+    while lines and (not lines[-1].strip() or _is_page_artifact_line(lines[-1])):
+        lines.pop()
+    return "\n".join(lines)
 
 
 def detect_content_mismatch(path: str | Path, extension: str) -> str | None:
@@ -236,9 +266,7 @@ def extract_document(
             for page_number, page in enumerate(reader.pages, start=1):
                 page_text = page.extract_text()
                 if page_text:
-                    # Strip leading/trailing newlines so joining pages with "\n\n"
-                    # can never produce 4+ newlines that shift orchestrator offsets.
-                    normalized = _normalize_page_text(page_text).strip("\n")
+                    normalized = _strip_page_artifacts(_normalize_page_text(page_text))
                     if normalized.strip():
                         extracted_pages.append((page_number, normalized))
         except PyPdfError as exc:
