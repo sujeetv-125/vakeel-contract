@@ -49,3 +49,8 @@ files = ["app"]
 [tool.pydantic-mypy]
 init_forbid_extra = false
 init_typed = false
+
+[dependency-groups]
+dev = [
+    "defusedxml>=0.7.1",
+]
