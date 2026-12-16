@@ -1,5 +1,5 @@
 pack: in
-version: "2026-12-15.1"
+version: "2026-12-16.1"
 description: "India-specific contract rules grounded in the Indian Contract Act, 1872 and Arbitration and Conciliation Act, 1996."
 activate_if:
   - '\bindia\b'
@@ -39,8 +39,9 @@ rules:
     explanation: "Under Section 27 of the Indian Contract Act, 1872, agreements in restraint of trade are generally void beyond the narrow statutory exception for the sale of goodwill of a business; post-termination non-compete covenants are typically unenforceable in Indian courts."
     mitigation: "Replace post-termination non-competes with narrowly tailored confidentiality, IP protection, and reasonable non-solicitation covenants, and consult Indian counsel."
     any_of:
-      - '\b(?:non-?compete|not\s+compete|refrain\s+from\s+competing|similar\s+or\s+competing\s+business)\b[^.\n]{0,90}\b(?:after|following|post-?|upon)\s+(?:termination|expiry|cessation|leaving)\b'
-      - '\b(?:after|following|upon)\s+(?:termination|expiry|cessation)\b[^.\n]{0,90}\b(?:non-?compete|not\s+engage\s+in\s+(?:any\s+)?competing|not\s+compete)\b'
+      - '\bpost-?\s*termination\s+non-?compete\b'
+      - '\b(?:non-?compete|not\s+compete|refrain\s+from\s+competing|similar\s+or\s+competing\s+business)\b[^.\n]{0,130}\b(?:(?:after|following|upon)\s+(?:the\s+)?(?:termination|expir(?:y|ation)|cessation|leaving)|post-?\s*(?:termination|expir(?:y|ation)))\b'
+      - '\b(?:(?:after|following|upon)\s+(?:the\s+)?(?:termination|expir(?:y|ation)|cessation)|post-?\s*(?:termination|expir(?:y|ation)))\b[^.\n]{0,130}\b(?:non-?compete|not\s+engage\s+in\s+(?:any\s+)?competing|not\s+compete|refrain\s+from\s+competing)\b'
 
   - id: in.risk.restraint_of_legal_proceedings
     kind: risk

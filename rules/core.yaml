@@ -1,5 +1,5 @@
 pack: core
-version: "2026-12-15.1"
+version: "2026-12-16.1"
 description: "Core jurisdiction-neutral contract clause and risk rules."
 rules:
   # ------------------------------------------------------------------------- #
@@ -11,7 +11,7 @@ rules:
     description: "Payment obligations, fees, invoicing, taxes, or late-payment terms."
     any_of:
       - '\b(?:fees?|charges?|consideration|compensation)\b[^.\n]{0,80}\b(?:pay|payable|paid|invoice[ds]?|invoicing)\b'
-      - '\b(?:shall|will|agrees?\s+to)\s+pay\b[^.\n]{0,80}\b(?:within|days|monthly|annually|inr|usd|eur|gbp|\$|₹|rs\.?)\b'
+      - '\b(?:shall|will|agrees?\s+to)\s+pay\b(?!\s+(?:a\s+|any\s+)?(?:penalty|penal|liquidated\s+damages|damages))[^.\n]{0,80}\b(?:within|days|monthly|annually|inr|usd|eur|gbp|\$|₹|rs\.?)\b'
       - '\binvoice[ds]?\b[^.\n]{0,60}\b(?:due|payable|within\s+\d{1,3}\s+days|net\s*\d{1,3})\b'
       - '\blate\s+(?:payment|fee|interest)\b[^.\n]{0,60}\b(?:%|percent|per\s+month|per\s+annum)\b'
 
