@@ -6,6 +6,7 @@ import asyncio
 from dataclasses import dataclass
 from pathlib import Path
 import re
+import threading
 
 from pydantic import BaseModel
 
@@ -69,8 +70,9 @@ _CONTRACT_TYPE_SCORES: tuple[tuple[str, tuple[re.Pattern[str], ...]], ...] = (
         "Master Services Agreement",
         (
             re.compile(r"\bmaster\s+services?\s+agreement\b", re.IGNORECASE),
-            re.compile(r"\bstatement\s+of\s+work\b", re.IGNORECASE),
-            re.compile(r"\bservice\s+provider\b", re.IGNORECASE),
+            re.compile(r"\bstatement\s+of\s+work\b|\bSOW\b"),
+            re.compile(r"\b(?:client|customer)\b", re.IGNORECASE),
+            re.compile(r"\b(?:vendor|service\s+provider)\b", re.IGNORECASE),
         ),
     ),
     (
@@ -97,23 +99,6 @@ _CONTRACT_TYPE_SCORES: tuple[tuple[str, tuple[re.Pattern[str], ...]], ...] = (
             re.compile(r"\b(?:landlord|lessor)\b", re.IGNORECASE),
             re.compile(r"\b(?:tenant|lessee)\b", re.IGNORECASE),
             re.compile(r"\bsecurity\s+deposit\b", re.IGNORECASE),
-        ),
-    ),
-    (
-        "Master Services Agreement",
-        (
-            re.compile(r"\bmaster\s+services?\s+agreement\b", re.IGNORECASE),
-            re.compile(r"\bstatement\s+of\s+work\b|\bSOW\b"),
-            re.compile(r"\b(?:client|customer)\b", re.IGNORECASE),
-            re.compile(r"\b(?:vendor|service\s+provider)\b", re.IGNORECASE),
-        ),
-    ),
-    (
-        "Consulting / Services Agreement",
-        (
-            re.compile(r"\b(?:consulting|consultancy|services?)\s+agreement\b", re.IGNORECASE),
-            re.compile(r"\b(?:consultant|contractor|vendor)\b", re.IGNORECASE),
-            re.compile(r"\bdeliverables?\b", re.IGNORECASE),
         ),
     ),
     (
@@ -374,6 +359,43 @@ def _short_snippet(text: str, max_chars: int = 240) -> str:
     return (collapsed[: cut if cut > 80 else max_chars]).rstrip(" ,;") + "..."
 
 
+class _RunScopedRulesEngine:
+    """Single-run view of ``RulesEngine`` that caches ``_scan()`` across sections."""
+
+    def __init__(self, parent: RulesEngine) -> None:
+        self._parent = parent
+        self.name = parent.name
+        self.version = parent.version
+        self._lock = threading.Lock()
+        self._cache: dict[tuple[str, str | None], _AnalysisBundle] = {}
+
+    def _get_bundle(self, text: str, perspective: str | None) -> _AnalysisBundle:
+        key = (text, perspective)
+        with self._lock:
+            bundle = self._cache.get(key)
+            if bundle is None:
+                bundle = self._parent._scan(text, perspective)
+                self._cache[key] = bundle
+            return bundle
+
+    def _run_section_sync(
+        self,
+        kind: AnalysisType,
+        text: str,
+        perspective: str | None,
+    ) -> SectionResult:
+        bundle = self._get_bundle(text, perspective)
+        return self._parent._build_section_result(kind, text, perspective, bundle)
+
+    async def run_section(
+        self,
+        kind: AnalysisType,
+        text: str,
+        perspective: str | None,
+    ) -> SectionResult:
+        return await asyncio.to_thread(self._run_section_sync, kind, text, perspective)
+
+
 class RulesEngine:
     """Fast, offline, deterministic contract analysis engine driven by YAML rule packs."""
 
@@ -387,6 +409,11 @@ class RulesEngine:
     ) -> None:
         self._rule_set = rule_set or load_rule_set(rules_dir)
         self.version: str = self._rule_set.version
+
+    def for_run(self) -> _RunScopedRulesEngine:
+        """Return a thread-safe run-scoped view that scans the document only once."""
+
+        return _RunScopedRulesEngine(self)
 
     def _scan(self, text: str, perspective: str | None) -> _AnalysisBundle:
         segments = segment_contract(text)
@@ -675,13 +702,13 @@ class RulesEngine:
             signatures_and_execution=_extract_signatures(text),
         )
 
-    def _run_section_sync(
+    def _build_section_result(
         self,
         kind: AnalysisType,
         text: str,
         perspective: str | None,
+        bundle: _AnalysisBundle,
     ) -> SectionResult:
-        bundle = self._scan(text, perspective)
         value: BaseModel
         if kind is AnalysisType.CLAUSES:
             value = self._build_clauses(bundle)
@@ -700,6 +727,15 @@ class RulesEngine:
             model="rules",
             warnings=(RULES_ENGINE_WARNING,),
         )
+
+    def _run_section_sync(
+        self,
+        kind: AnalysisType,
+        text: str,
+        perspective: str | None,
+    ) -> SectionResult:
+        bundle = self._scan(text, perspective)
+        return self._build_section_result(kind, text, perspective, bundle)
 
     async def run_section(
         self,

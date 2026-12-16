@@ -1,7 +1,9 @@
 import logging
+import os
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI, HTTPException
+from fastapi.middleware.cors import CORSMiddleware
 
 from app import __version__
 from app.config import (
@@ -48,6 +50,18 @@ app = FastAPI(
     version=__version__,
     lifespan=lifespan,
 )
+
+# Optional CORS middleware configured from environment without requiring full settings at import time.
+_raw_cors = os.getenv("CORS_ORIGINS", "")
+_cors_origins = [origin.strip() for origin in _raw_cors.split(",") if origin.strip()]
+if _cors_origins:
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=_cors_origins,
+        allow_credentials=False,
+        allow_methods=["GET", "POST", "DELETE", "OPTIONS"],
+        allow_headers=["X-API-Key", "X-LLM-API-Key", "Content-Type"],
+    )
 
 # Middleware added last runs first: request IDs wrap everything, then the size guard.
 app.add_middleware(

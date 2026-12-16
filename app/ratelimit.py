@@ -1,6 +1,6 @@
 """Small in-memory sliding-window rate limiter.
 
-State lives in this process, so limits apply per worker.  Put a shared store
+State lives in this process, so limits apply per worker. Put a shared store
 (Redis) or an API gateway in front when running several workers.
 """
 
@@ -76,11 +76,25 @@ def reset_rate_limits() -> None:
     _limiter.reset()
 
 
-def _identity(request: Request, owner_id: str | None) -> str:
+def _client_ip(request: Request, *, trust_proxy_headers: bool) -> str:
+    if trust_proxy_headers:
+        forwarded = request.headers.get("x-forwarded-for")
+        if forwarded:
+            first = forwarded.split(",", 1)[0].strip()
+            if first:
+                return first
+    return request.client.host if request.client else "unknown"
+
+
+def _identity(
+    request: Request,
+    owner_id: str | None,
+    *,
+    trust_proxy_headers: bool = False,
+) -> str:
     if owner_id:
         return f"owner:{owner_id}"
-    host = request.client.host if request.client else "unknown"
-    return f"ip:{host}"
+    return f"ip:{_client_ip(request, trust_proxy_headers=trust_proxy_headers)}"
 
 
 def _too_many(retry_after: float, what: str) -> HTTPException:
@@ -99,7 +113,7 @@ async def limit_requests(
 
     settings = get_settings()
     retry = _limiter.check(
-        f"general:{_identity(request, owner_id)}",
+        f"general:{_identity(request, owner_id, trust_proxy_headers=settings.trust_proxy_headers)}",
         settings.rate_limit_per_minute,
         60.0,
     )
@@ -111,11 +125,11 @@ async def limit_analysis(
     request: Request,
     owner_id: Annotated[str | None, Depends(authenticated_owner)] = None,
 ) -> None:
-    """Stricter limit for endpoints that spend Gemini quota."""
+    """Stricter limit for endpoints that spend LLM quota."""
 
     settings = get_settings()
     retry = _limiter.check(
-        f"analysis:{_identity(request, owner_id)}",
+        f"analysis:{_identity(request, owner_id, trust_proxy_headers=settings.trust_proxy_headers)}",
         settings.analysis_rate_limit_per_hour,
         3600.0,
     )

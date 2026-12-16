@@ -29,6 +29,7 @@ UPLOAD_DIR = PROJECT_ROOT / "uploads"
 DEFAULT_GEMINI_MODEL = "gemini-3.8-flash"
 
 AnalyzerChoice = Literal["auto", "rules", "gemini", "openai_compat"]
+OpenAIResponseFormat = Literal["json_object", "json_schema"]
 
 
 class ConfigurationError(RuntimeError):
@@ -68,7 +69,7 @@ class Settings(BaseSettings):
         description="MongoDB database name.",
     )
 
-    # API security
+    # API security & networking
     auth_enabled: bool = Field(
         default=True,
         validation_alias="AUTH_ENABLED",
@@ -78,6 +79,16 @@ class Settings(BaseSettings):
         default=None,
         validation_alias="API_KEYS",
         description="Comma-separated list of valid API keys.",
+    )
+    cors_origins: Optional[str] = Field(
+        default=None,
+        validation_alias="CORS_ORIGINS",
+        description="Optional comma-separated CORS allowed origins.",
+    )
+    trust_proxy_headers: bool = Field(
+        default=False,
+        validation_alias="TRUST_PROXY_HEADERS",
+        description="Trust X-Forwarded-For for client IP rate-limiting behind a reverse proxy.",
     )
     rate_limit_per_minute: int = Field(
         default=120,
@@ -241,6 +252,23 @@ class Settings(BaseSettings):
         le=32,
         validation_alias="OPENAI_COMPAT_MAX_CONCURRENCY",
     )
+    openai_compat_rpm: int = Field(
+        default=0,
+        ge=0,
+        validation_alias="OPENAI_COMPAT_RPM",
+        description="Client-side requests/minute budget for openai_compat. 0 disables.",
+    )
+    openai_compat_tpm: int = Field(
+        default=0,
+        ge=0,
+        validation_alias="OPENAI_COMPAT_TPM",
+        description="Client-side input tokens/minute budget for openai_compat. 0 disables.",
+    )
+    openai_compat_response_format: OpenAIResponseFormat = Field(
+        default="json_object",
+        validation_alias="OPENAI_COMPAT_RESPONSE_FORMAT",
+        description="Structured output mode: json_object (broadest compatibility) or json_schema.",
+    )
 
     @field_validator("analyzer", mode="before")
     @classmethod
@@ -248,6 +276,14 @@ class Settings(BaseSettings):
         if isinstance(value, str):
             cleaned = value.strip().lower()
             return cleaned or "auto"
+        return value
+
+    @field_validator("openai_compat_response_format", mode="before")
+    @classmethod
+    def _normalize_openai_response_format(cls, value: object) -> object:
+        if isinstance(value, str):
+            cleaned = value.strip().lower()
+            return cleaned or "json_object"
         return value
 
     @field_validator("gemini_model", mode="before")
@@ -261,6 +297,7 @@ class Settings(BaseSettings):
         "gemini_fallback_model",
         "gemini_thinking_level",
         "openai_compat_model",
+        "cors_origins",
         mode="before",
     )
     @classmethod
@@ -305,6 +342,14 @@ class Settings(BaseSettings):
             return ()
         raw = self.api_keys.get_secret_value()
         return tuple(part.strip() for part in raw.split(",") if part.strip())
+
+    @property
+    def cors_origin_list(self) -> list[str]:
+        """Return configured CORS origins as a cleaned list."""
+
+        if not self.cors_origins:
+            return []
+        return [origin.strip() for origin in self.cors_origins.split(",") if origin.strip()]
 
     def validate_security_configuration(self) -> None:
         """Refuse to start an unauthenticated API unless that was explicit."""

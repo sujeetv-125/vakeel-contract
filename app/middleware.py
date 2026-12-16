@@ -52,6 +52,11 @@ class RequestIdMiddleware:
             _request_id.reset(token)
 
 
+def _normalize_path(path: str) -> str:
+    stripped = path.rstrip("/")
+    return stripped or "/"
+
+
 class MaxBodySizeMiddleware:
     """Reject oversized request bodies before the application buffers them.
 
@@ -69,14 +74,17 @@ class MaxBodySizeMiddleware:
     ):
         self.app = app
         self.default_limit = default_limit
-        self.path_limits = path_limits or {}
+        self.path_limits = {
+            _normalize_path(path): limit
+            for path, limit in (path_limits or {}).items()
+        }
 
     async def __call__(self, scope, receive, send):
         if scope["type"] != "http":
             await self.app(scope, receive, send)
             return
 
-        limit = self.path_limits.get(scope["path"], self.default_limit)
+        limit = self.path_limits.get(_normalize_path(scope["path"]), self.default_limit)
 
         declared = None
         for name, value in scope.get("headers", []):

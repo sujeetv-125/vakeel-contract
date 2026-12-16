@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
 import json
 import logging
 import random
@@ -15,9 +17,15 @@ from pydantic import BaseModel, ValidationError
 
 from app.config import Settings
 from app.service.engines.base import SectionResult
+from app.service.engines.gemini import (
+    PROMPT_OVERHEAD_TOKENS,
+    _estimate_tokens,
+    _RateLimiter,
+)
 from app.service.errors import (
     ContractAnalysisError,
     EngineConfigurationError,
+    InvalidContractInput,
     ModelResponseError,
 )
 from app.service.prompt import PROMPT_VERSION, SYSTEM_INSTRUCTION, build_prompt
@@ -51,13 +59,25 @@ class _ProviderHTTPError(Exception):
 
 
 def _parse_retry_after(header_value: str | None) -> float | None:
+    """Parse both numeric delta-seconds and RFC 9110 HTTP-date Retry-After headers."""
+
     if not header_value:
         return None
+    stripped = header_value.strip()
     try:
-        seconds = float(header_value.strip())
+        seconds = float(stripped)
+        return max(0.0, seconds)
     except ValueError:
+        pass
+
+    try:
+        target = parsedate_to_datetime(stripped)
+    except (TypeError, ValueError, OverflowError):
         return None
-    return max(0.0, seconds)
+    if target.tzinfo is None:
+        target = target.replace(tzinfo=timezone.utc)
+    delta = (target - datetime.now(timezone.utc)).total_seconds()
+    return max(0.0, delta)
 
 
 def _strip_json_fences(raw_text: str) -> str:
@@ -185,6 +205,7 @@ class OpenAICompatAnalyzer:
         api_key_override: str | None = None,
         owns_client: bool = True,
         semaphore: asyncio.Semaphore | None = None,
+        limiter: _RateLimiter | None = None,
     ) -> None:
         if not settings.openai_compat_base_url or not settings.openai_compat_model:
             raise EngineConfigurationError(
@@ -198,6 +219,10 @@ class OpenAICompatAnalyzer:
         self._client = client
         self._owns_client = owns_client
         self._semaphore = semaphore or asyncio.Semaphore(max(1, settings.openai_compat_max_concurrency))
+        self._limiter = limiter or _RateLimiter(
+            settings.openai_compat_rpm,
+            settings.openai_compat_tpm,
+        )
 
     def with_api_key(self, api_key: str | None) -> OpenAICompatAnalyzer:
         """Return a request-scoped view using a caller-supplied key in memory only."""
@@ -210,7 +235,20 @@ class OpenAICompatAnalyzer:
             api_key_override=api_key,
             owns_client=False,
             semaphore=self._semaphore,
+            limiter=self._limiter,
         )
+
+    def validate_text(self, text: str) -> None:
+        """Fail fast when a single request exceeds the configured TPM budget."""
+
+        tpm = self._settings.openai_compat_tpm
+        est_tokens = _estimate_tokens(text) + PROMPT_OVERHEAD_TOKENS
+        if tpm and est_tokens > tpm:
+            raise InvalidContractInput(
+                f"Contract is roughly {est_tokens:,} tokens per request, above the {tpm:,} "
+                "tokens-per-minute limit, so no request could ever succeed. Split the document, "
+                "or raise OPENAI_COMPAT_TPM (0 turns this check off)."
+            )
 
     def _effective_api_key(self) -> str | None:
         if self._api_key_override is not None:
@@ -233,6 +271,22 @@ class OpenAICompatAnalyzer:
             f"{schema_json}"
         )
 
+    def _response_format_for(
+        self,
+        schema: type[BaseModel],
+        *,
+        use_json_schema: bool,
+    ) -> dict[str, Any]:
+        if use_json_schema:
+            return {
+                "type": "json_schema",
+                "json_schema": {
+                    "name": schema.__name__,
+                    "schema": schema.model_json_schema(),
+                },
+            }
+        return {"type": "json_object"}
+
     async def run_section(
         self,
         kind: AnalysisType,
@@ -249,26 +303,53 @@ class OpenAICompatAnalyzer:
         if api_key:
             headers["Authorization"] = f"Bearer {api_key}"
 
-        body = {
-            "model": self._model,
-            "messages": [
-                {"role": "system", "content": self._system_instruction_for(llm_schema)},
-                {"role": "user", "content": build_prompt(kind, text, perspective=perspective)},
-            ],
-            "response_format": {"type": "json_object"},
-            "max_tokens": settings.openai_compat_max_output_tokens,
-        }
+        system_msg = self._system_instruction_for(llm_schema)
+        user_msg = build_prompt(kind, text, perspective=perspective)
+        est_tokens = _estimate_tokens(system_msg) + _estimate_tokens(user_msg)
+        use_json_schema = settings.openai_compat_response_format == "json_schema"
         url = f"{self._base_url}/chat/completions"
 
         last_exc: BaseException | None = None
         for attempt in range(settings.openai_compat_max_retries + 1):
             started = time.monotonic()
+            body = {
+                "model": self._model,
+                "messages": [
+                    {"role": "system", "content": system_msg},
+                    {"role": "user", "content": user_msg},
+                ],
+                "response_format": self._response_format_for(
+                    llm_schema, use_json_schema=use_json_schema
+                ),
+                "max_tokens": settings.openai_compat_max_output_tokens,
+            }
             try:
                 async with self._semaphore:
+                    await self._limiter.acquire(est_tokens)
                     resp = await asyncio.wait_for(
                         client.post(url, headers=headers, json=body),
                         timeout=settings.openai_compat_timeout_seconds + 5,
                     )
+
+                # Some OpenAI-compatible gateways/local servers reject response_format=json_schema
+                # with HTTP 400; gracefully fall back to json_object once.
+                if resp.status_code == 400 and use_json_schema:
+                    logger.warning(
+                        "engine=openai_compat analysis=%s model=%s rejected json_schema (HTTP 400); "
+                        "retrying with json_object",
+                        kind.value,
+                        self._model,
+                    )
+                    use_json_schema = False
+                    body["response_format"] = self._response_format_for(
+                        llm_schema, use_json_schema=False
+                    )
+                    async with self._semaphore:
+                        await self._limiter.acquire(est_tokens)
+                        resp = await asyncio.wait_for(
+                            client.post(url, headers=headers, json=body),
+                            timeout=settings.openai_compat_timeout_seconds + 5,
+                        )
 
                 if resp.status_code >= 400:
                     raise _ProviderHTTPError(
