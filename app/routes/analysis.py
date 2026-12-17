@@ -2,10 +2,10 @@
 
 from __future__ import annotations
 
-from typing import Annotated,Literal
-from fastapi.responses import StreamingResponse
+from typing import Annotated, Literal
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request, Response
+from fastapi.responses import StreamingResponse
 
 from app.config import get_settings
 from app.models import (
@@ -100,13 +100,27 @@ async def analyze(
     ),
     engine: EngineName | None = Query(
         default=None,
-        description="Optional engine override (rules, gemini, or openai_compat).",
+        description="Optional engine override (rules, gemini, openai_compat, or hybrid).",
     ),
     x_llm_api_key: Annotated[
         str | None,
         Header(
             alias="X-LLM-API-Key",
-            description="Optional per-request key for openai_compat (kept in memory only).",
+            description="Optional per-request key for gemini, openai_compat, or hybrid (kept in memory only).",
+        ),
+    ] = None,
+    x_llm_base_url: Annotated[
+        str | None,
+        Header(
+            alias="X-LLM-Base-URL",
+            description="Optional trusted HTTPS OpenAI-compatible provider base URL for BYOK.",
+        ),
+    ] = None,
+    x_llm_model: Annotated[
+        str | None,
+        Header(
+            alias="X-LLM-Model",
+            description="Optional model identifier override for BYOK.",
         ),
     ] = None,
     owner_id: OwnerId = None,
@@ -121,6 +135,8 @@ async def analyze(
             perspective=perspective,
             requested_engine=engine,
             llm_api_key=x_llm_api_key,
+            llm_base_url=x_llm_base_url,
+            llm_model=x_llm_model,
             owner_id=owner_id,
             registry=registry,
         )
@@ -153,7 +169,21 @@ async def start_analysis_job(
         str | None,
         Header(
             alias="X-LLM-API-Key",
-            description="Optional per-request key for openai_compat (kept in memory only).",
+            description="Optional per-request key for gemini, openai_compat, or hybrid (kept in memory only).",
+        ),
+    ] = None,
+    x_llm_base_url: Annotated[
+        str | None,
+        Header(
+            alias="X-LLM-Base-URL",
+            description="Optional trusted HTTPS OpenAI-compatible provider base URL for BYOK.",
+        ),
+    ] = None,
+    x_llm_model: Annotated[
+        str | None,
+        Header(
+            alias="X-LLM-Model",
+            description="Optional model identifier override for BYOK.",
         ),
     ] = None,
     owner_id: OwnerId = None,
@@ -169,6 +199,8 @@ async def start_analysis_job(
             perspective=body.perspective,
             requested_engine=body.engine,
             llm_api_key=x_llm_api_key,
+            llm_base_url=x_llm_base_url,
+            llm_model=x_llm_model,
             owner_id=owner_id,
             registry=registry,
         )
@@ -255,6 +287,7 @@ async def compare_analysis_runs(
         DatabaseUnavailableError,
     ) as exc:
         raise _to_http_error(exc) from exc
+
 
 @router.get("/{contract_id}/events")
 async def stream_analysis_events(

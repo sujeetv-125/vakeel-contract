@@ -3,9 +3,10 @@ Pydantic schemas for the contract analysis.
 
 Three groups:
   * Public analysis schemas (GeneralAnalysis, ClauseExtraction, RiskAssessment, ContractSummary)
-    including post-hoc provenance metadata such as ``rule_id``, ``char_start``, ``char_end``, and ``page``.
+    including post-hoc provenance metadata such as ``rule_id``, ``basis``, ``authority``,
+    ``char_start``, ``char_end``, and ``page``.
   * LLM response schemas (LLM_RESPONSE_SCHEMAS): stripped of post-hoc / rules-only metadata so
-    language models never invent rule IDs, offsets, or page numbers.
+    language models never invent rule IDs, authorities, offsets, or page numbers.
   * ContractAnalysis / SectionMeta / UsageStats: the final object returned by analyze_contract().
 """
 
@@ -19,7 +20,12 @@ from pydantic import BaseModel, Field
 # --------------------------------------------------------------------------- #
 # Enums & literals
 # --------------------------------------------------------------------------- #
-EngineName = Literal["rules", "gemini", "openai_compat","hybrid"]
+EngineName = Literal["rules", "gemini", "openai_compat", "hybrid"]
+RiskBasis = Literal[
+    "statutory_requirement",
+    "commercial_best_practice",
+    "heuristic_indicator",
+]
 
 
 class AnalysisType(str, Enum):
@@ -150,6 +156,8 @@ class LLMRisk(BaseModel):
 
 class Risk(LLMRisk):
     rule_id: Optional[str] = None
+    basis: Optional[RiskBasis] = None
+    authority: Optional[str] = None
 
 
 class LLMRiskAssessment(BaseModel):

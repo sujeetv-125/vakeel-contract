@@ -1,0 +1,305 @@
+@import "tailwindcss";
+
+:root,
+[data-theme="light"] {
+  color-scheme: light;
+
+  --font-serif: "Source Serif 4", Georgia, "Times New Roman", serif;
+  --font-sans: "IBM Plex Sans", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  --font-mono: "IBM Plex Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+
+  /* Surfaces */
+  --bg-canvas: #F9F9F7;
+  --bg-chrome: #F2F2EE;
+  --bg-chrome-hover: #E8E8E2;
+  --bg-surface: #FFFFFF;
+  --bg-surface-subtle: #F5F5F1;
+  --bg-surface-hover: #F7F7F3;
+  --bg-overlay: rgba(17, 19, 21, 0.42);
+
+  /* Borders */
+  --border-hairline: #E1E1DA;
+  --border-subtle: #ECECE6;
+  --border-strong: #C8C8BE;
+
+  /* Ink */
+  --ink-primary: #111315;
+  --ink-secondary: #3C4249;
+  --ink-muted: #646B73;
+  --ink-subtle: #8C939B;
+
+  /* Brand — Chancery Deep Teal */
+  --accent-brand: #0E3A3B;
+  --accent-brand-hover: #154E50;
+  --accent-brand-ink: #F9F9F7;
+  --accent-brand-soft: #EAF2F2;
+  --accent-brand-border: #BDD6D6;
+
+  /* Statutory / Evidence — Archive Ochre */
+  --accent-statute: #92540F;
+  --accent-statute-bg: #FBF5EC;
+  --accent-statute-border: #E5CFAF;
+
+  /* Severity Tokens */
+  --sev-critical-ink: #991B1B;
+  --sev-critical-bg: #FEF2F2;
+  --sev-critical-border: #FECACA;
+  --sev-critical-dot: #DC2626;
+
+  --sev-high-ink: #9A3412;
+  --sev-high-bg: #FFF7ED;
+  --sev-high-border: #FED7AA;
+  --sev-high-dot: #EA580C;
+
+  --sev-medium-ink: #854D0E;
+  --sev-medium-bg: #FEFCE8;
+  --sev-medium-border: #FEF08A;
+  --sev-medium-dot: #CA8A04;
+
+  --sev-low-ink: #166534;
+  --sev-low-bg: #F0FDF4;
+  --sev-low-border: #BBF7D0;
+  --sev-low-dot: #16A34A;
+
+  /* Document Evidence & Search Highlights */
+  --evidence-bg: #FEF3C7;
+  --evidence-ink: #111315;
+  --evidence-ring: rgba(180, 83, 9, 0.45);
+  --evidence-pulse: #FDE68A;
+
+  --search-bg: #FEF08A;
+  --search-ink: #111315;
+  --search-active-bg: #B45309;
+  --search-active-ink: #FFFFFF;
+
+  --scrollbar-thumb: #D1D1C7;
+  --scrollbar-thumb-hover: #AEAEA2;
+}
+
+[data-theme="dark"] {
+  color-scheme: dark;
+
+  --font-serif: "Source Serif 4", Georgia, "Times New Roman", serif;
+  --font-sans: "IBM Plex Sans", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  --font-mono: "IBM Plex Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+
+  /* Surfaces — Chambers Slate (carefully stepped, zero pure black) */
+  --bg-canvas: #0F1215;
+  --bg-chrome: #15191E;
+  --bg-chrome-hover: #1E242B;
+  --bg-surface: #1A1F25;
+  --bg-surface-subtle: #20262E;
+  --bg-surface-hover: #242B34;
+  --bg-overlay: rgba(5, 7, 10, 0.68);
+
+  /* Borders */
+  --border-hairline: #2B323C;
+  --border-subtle: #232932;
+  --border-strong: #3D4654;
+
+  /* Ink */
+  --ink-primary: #F1F3F5;
+  --ink-secondary: #C3CBD4;
+  --ink-muted: #8F99A6;
+  --ink-subtle: #687382;
+
+  /* Brand — Lifted Chancery Teal */
+  --accent-brand: #2A7B7D;
+  --accent-brand-hover: #359193;
+  --accent-brand-ink: #F7FAFA;
+  --accent-brand-soft: #132A2C;
+  --accent-brand-border: #234E50;
+
+  /* Statutory / Evidence — Warm Ochre */
+  --accent-statute: #E2A24E;
+  --accent-statute-bg: #271E12;
+  --accent-statute-border: #4D391F;
+
+  /* Severity Tokens (muted dark-mode washes, legible inks) */
+  --sev-critical-ink: #FCA5A5;
+  --sev-critical-bg: #2E1518;
+  --sev-critical-border: #5C262C;
+  --sev-critical-dot: #EF4444;
+
+  --sev-high-ink: #FDBA74;
+  --sev-high-bg: #2D1C12;
+  --sev-high-border: #5A351E;
+  --sev-high-dot: #F97316;
+
+  --sev-medium-ink: #FDE047;
+  --sev-medium-bg: #2A2411;
+  --sev-medium-border: #54461C;
+  --sev-medium-dot: #EAB308;
+
+  --sev-low-ink: #86EFAC;
+  --sev-low-bg: #13291C;
+  --sev-low-border: #224D33;
+  --sev-low-dot: #22C55E;
+
+  /* Document Evidence & Search Highlights */
+  --evidence-bg: #3D2E12;
+  --evidence-ink: #FDE68A;
+  --evidence-ring: rgba(217, 119, 6, 0.55);
+  --evidence-pulse: #5A4117;
+
+  --search-bg: #423716;
+  --search-ink: #FEF08A;
+  --search-active-bg: #D97706;
+  --search-active-ink: #0F1215;
+
+  --scrollbar-thumb: #313A46;
+  --scrollbar-thumb-hover: #475364;
+}
+
+@layer base {
+  html {
+    font-family: var(--font-sans);
+    color: var(--ink-primary);
+    background-color: var(--bg-canvas);
+  }
+
+  body {
+    color: var(--ink-primary);
+    background-color: var(--bg-canvas);
+  }
+
+  h1,
+  h2,
+  .font-editorial {
+    font-family: var(--font-serif);
+    letter-spacing: -0.015em;
+  }
+
+  .font-mono-code {
+    font-family: var(--font-mono);
+  }
+
+  .tabular-nums {
+    font-variant-numeric: tabular-nums;
+  }
+
+  ::selection {
+    background-color: var(--accent-brand-soft);
+    color: var(--ink-primary);
+  }
+}
+
+/* Restrained, functional editorial motion */
+@keyframes fadeUpIn {
+  from {
+    opacity: 0;
+    transform: translateY(6px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+@keyframes fadeIn {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+@keyframes slideInRight {
+  from {
+    opacity: 0;
+    transform: translateX(20px);
+  }
+  to {
+    opacity: 1;
+    transform: translateX(0);
+  }
+}
+
+@keyframes shimmerSlide {
+  0% {
+    transform: translateX(-100%);
+  }
+  100% {
+    transform: translateX(260%);
+  }
+}
+
+@keyframes evidencePulse {
+  0% {
+    background-color: var(--evidence-pulse);
+    box-shadow: 0 0 0 3px var(--evidence-ring);
+  }
+  100% {
+    background-color: var(--evidence-bg);
+    box-shadow: 0 0 0 1px var(--evidence-ring);
+  }
+}
+
+.animate-fade-up {
+  animation: fadeUpIn 0.28s cubic-bezier(0.16, 1, 0.3, 1) both;
+}
+
+.animate-fade-in {
+  animation: fadeIn 0.18s ease-out both;
+}
+
+.animate-drawer-right {
+  animation: slideInRight 0.22s cubic-bezier(0.16, 1, 0.3, 1) both;
+}
+
+.animate-shimmer-bar {
+  animation: shimmerSlide 1.6s cubic-bezier(0.4, 0, 0.2, 1) infinite;
+}
+
+.evidence-highlight {
+  background-color: var(--evidence-bg);
+  color: var(--evidence-ink);
+  border-radius: 2px;
+  padding: 1px 2px;
+  box-shadow: 0 0 0 1px var(--evidence-ring);
+  animation: evidencePulse 0.9s ease-out;
+}
+
+.search-match {
+  background-color: var(--search-bg);
+  color: var(--search-ink);
+  border-radius: 2px;
+  padding: 0 1px;
+}
+
+.search-match-active {
+  background-color: var(--search-active-bg);
+  color: var(--search-active-ink);
+  border-radius: 2px;
+  padding: 1px 2px;
+  box-shadow: 0 0 0 2px var(--evidence-ring);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .animate-fade-up,
+  .animate-fade-in,
+  .animate-drawer-right,
+  .animate-shimmer-bar,
+  .evidence-highlight {
+    animation: none !important;
+  }
+}
+
+::-webkit-scrollbar {
+  width: 7px;
+  height: 7px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: var(--scrollbar-thumb);
+  border-radius: 9999px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: var(--scrollbar-thumb-hover);
+}

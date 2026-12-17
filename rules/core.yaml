@@ -1,6 +1,6 @@
 pack: core
-version: "2026-12-16.1"
-description: "Core jurisdiction-neutral contract clause and risk rules."
+version: "2026-12-17.1"
+description: "Core jurisdiction-neutral contract clause and risk rules with negative false-positive guards."
 rules:
   # ------------------------------------------------------------------------- #
   # Clause extraction rules
@@ -31,6 +31,7 @@ rules:
     description: "Confidentiality, non-disclosure obligations, or standard exclusions."
     any_of:
       - '\bconfidential\s+information\b[^.\n]{0,80}\b(?:disclose|disclosure|confidence|confidential|protect|use)\b'
+      - '\b(?:protect|safeguard|preserve)\b[^.\n]{0,50}\bconfidential\s+information\b'
       - '\b(?:non-disclosure|nondisclosure|keep\s+confidential|maintain\s+confidentiality)\b'
       - '\bshall\s+not\s+disclose\b[^.\n]{0,80}\b(?:third\s+part(?:y|ies)|any\s+person|confidential)\b'
 
@@ -40,7 +41,8 @@ rules:
     description: "Limitation of liability, liability caps, consequential damages exclusions, or indemnities."
     any_of:
       - '\blimitation\s+of\s+liability\b'
-      - '\b(?:aggregate|total|maximum)\s+liability\b[^.\n]{0,80}\b(?:exceed|capped|limited\s+to)\b'
+      - '\b(?:aggregate|total|maximum)\s+(?:cumulative\s+)?liability\b[^.\n]{0,80}\b(?:exceed|capped|limited\s+to)\b'
+      - '\b(?:cap|limit)\s+(?:on|of)\s+liability\b'
       - '\b(?:indirect|incidental|consequential|punitive|special)\s+damages\b'
       - '\b(?:indemnify|indemnification|hold\s+harmless)\b[^.\n]{0,80}\b(?:claims?|losses?|damages?|liabilities)\b'
 
@@ -70,22 +72,29 @@ rules:
     kind: risk
     category: operational
     severity: high
-    affects: [client, vendor, contractor, employee]
+    basis: heuristic_indicator
+    authority: "Commercial contract-review heuristic"
+    affects: [vendor, contractor, employee, licensee]
     description: "Allows immediate termination at sole discretion without cause or notice."
-    explanation: "Unilateral termination without cause or adequate notice creates sudden operational disruption and stranded investment."
-    mitigation: "Request a mutual notice period (e.g., 30 days) and payment for work completed or committed costs."
+    explanation: "Unilateral termination without cause or adequate notice generally creates sudden operational disruption, stranded investment, and unpaid work-in-progress exposure. Mutual notice-based termination for convenience is distinct and typically lower risk."
+    mitigation: "Request a mutual notice period (e.g., 30 days) and payment for work completed or committed non-cancellable costs."
     any_of:
       - '\bterminate\b[^.\n]{0,80}\b(?:at\s+any\s+time|sole\s+discretion|immediately)\b[^.\n]{0,80}\bwithout\s+(?:cause|notice|reason|liability)\b'
       - '\bwithout\s+(?:prior\s+)?notice\b[^.\n]{0,60}\b(?:sole\s+discretion|for\s+any\s+reason|without\s+cause)\b'
+    none_of:
+      - '\beither\s+party\s+may\s+terminate\b[^.\n]{0,80}\b\d{1,3}\s*(?:business\s+|calendar\s+)?(?:days?|months?)\s+(?:prior\s+)?(?:written\s+)?notice\b'
+      - '\bmutual(?:ly)?\s+terminate\b'
 
   - id: risk.uncapped_liability
     kind: risk
     category: financial
     severity: critical
-    affects: [vendor, contractor, client]
+    basis: commercial_best_practice
+    authority: "Commercial risk-allocation practice"
+    affects: [vendor, contractor, client, customer]
     description: "Exposes a party to unlimited or uncapped financial liability."
-    explanation: "Unlimited liability can exceed the contract value by orders of magnitude and create existential financial exposure."
-    mitigation: "Negotiate an aggregate liability cap tied to fees paid (e.g., 12 months of fees) and exclude indirect or consequential damages."
+    explanation: "Unlimited liability can exceed the contract value significantly and create severe financial exposure. Standard carve-outs (such as fraud, willful misconduct, or third-party IP indemnity) are sometimes negotiated separately and warrant legal review."
+    mitigation: "Negotiate an aggregate liability cap tied to fees paid (e.g., 12 months of fees) and exclude indirect or consequential damages, keeping any uncapped carve-outs narrow and explicit."
     any_of:
       - '\bunlimited\s+liability\b'
       - '\b(?:no|without\s+any)\s+(?:cap|limit|limitation)\s+on\s+liability\b'
@@ -95,21 +104,28 @@ rules:
     kind: risk
     category: financial
     severity: high
-    affects: [vendor, contractor, client]
+    basis: heuristic_indicator
+    authority: "Commercial contract-review heuristic"
+    affects: [vendor, contractor, customer]
     description: "Broad indemnification obligation covering all claims, losses, and expenses."
-    explanation: "Broad, uncapped, or one-sided indemnity wording can shift third-party and legal defense costs disproportionately onto one party."
-    mitigation: "Make indemnities mutual where appropriate, tie them to fault or third-party IP/injury claims, and cap indemnity exposure."
+    explanation: "Broad, one-sided indemnity wording can shift third-party claims and legal defense costs disproportionately onto one party. Review whether the clause is mutual, fault-based, or subject to an overall liability cap."
+    mitigation: "Make indemnities mutual where appropriate, tie them to fault or defined third-party IP/bodily-injury claims, add defense-control procedures, and clarify whether indemnity is capped."
     any_of:
       - '\b(?:indemnify|hold\s+harmless)\b[^.\n]{0,80}\b(?:any\s+and\s+all|all\s+claims|all\s+losses|whatsoever)\b'
+    none_of:
+      - '\beach\s+party\s+(?:shall|will|agrees?\s+to)\s+indemnify\b'
+      - '\bmutual(?:ly)?\s+indemnif(?:y|ication)\b'
 
   - id: risk.auto_renewal
     kind: risk
     category: operational
     severity: medium
+    basis: commercial_best_practice
+    authority: "Commercial procurement best practice"
     affects: [client, customer, licensee]
     description: "Contract renews automatically unless cancelled ahead of a notice window."
-    explanation: "Automatic renewal can lock a party into another full term if the opt-out window is missed."
-    mitigation: "Replace auto-renewal with explicit written renewal or require a reminder notice before the opt-out deadline."
+    explanation: "Automatic renewal can lock a party into another full term if the opt-out notice window is missed."
+    mitigation: "Replace auto-renewal with explicit written renewal or require a written renewal reminder ahead of the opt-out deadline."
     any_of:
       - '\bautomatically\s+renew(?:ed|s)?\b[^.\n]{0,80}\b(?:successive|additional|further|term|year|month)\b'
       - '\bauto-?renewal\b'
@@ -118,36 +134,51 @@ rules:
     kind: risk
     category: legal
     severity: high
-    affects: [client, customer, vendor, contractor]
+    basis: commercial_best_practice
+    authority: "Commercial contract-governance practice"
+    affects: [client, customer, licensee, vendor, contractor]
     description: "Permits one party to modify terms or pricing unilaterally."
-    explanation: "Allowing one party to change contract terms or fees without written consent undermines cost predictability and risk allocation."
-    mitigation: "Require amendments and fee changes to be agreed in writing by both parties, or add a termination right if prices increase."
+    explanation: "Allowing one party to change contract terms or fees without mutual written consent undermines cost predictability and risk allocation."
+    mitigation: "Require amendments and fee increases to be agreed in writing by both parties, or add a termination-for-convenience right with pro-rata refund if pricing changes."
     any_of:
       - '\b(?:modify|amend|change|update)\b[^.\n]{0,80}\b(?:sole\s+discretion|without\s+(?:prior\s+)?(?:written\s+)?consent|at\s+any\s+time)\b'
       - '\bincrease\s+(?:the\s+)?fees?\b[^.\n]{0,60}\b(?:sole\s+discretion|at\s+any\s+time|without\s+consent)\b'
+    none_of:
+      - '\b(?:with|upon|subject\s+to)\s+(?:the\s+)?(?:prior\s+)?written\s+consent\s+of\s+(?:both|the\s+other)\b'
+      - '\bmutually\s+agreed\s+in\s+writing\b'
 
   - id: risk.broad_ip_assignment
     kind: risk
     category: legal
     severity: medium
-    affects: [vendor, contractor, developer]
-    description: "Broad assignment of intellectual property rights without carving out pre-existing tools."
-    explanation: "Assigning all intellectual property created in connection with the engagement may unintentionally transfer reusable background IP or tools."
-    mitigation: "Explicitly carve out pre-existing/background IP and grant the client a license to background IP embedded in deliverables."
+    basis: commercial_best_practice
+    authority: "Commercial IP-allocation practice"
+    affects: [vendor, contractor, developer, consultant]
+    description: "Broad assignment of intellectual property rights without explicit background-IP carve-out detected."
+    explanation: "Assigning all intellectual property created in connection with the engagement may unintentionally transfer reusable pre-existing tools, libraries, or frameworks."
+    mitigation: "Explicitly carve out pre-existing/background IP and grant the client a non-exclusive license strictly to background IP embedded in final deliverables."
     any_of:
       - '\bassigns?\b[^.\n]{0,80}\ball\s+(?:right,?\s+title,?\s+and\s+interest|intellectual\s+property\s+rights?)\b'
       - '\bwork\s+made\s+for\s+hire\b[^.\n]{0,80}\b(?:sole\s+and\s+exclusive\s+property|all\s+intellectual\s+property)\b'
+    none_of:
+      - '\b(?:carv(?:e|ed|ing)\s+out|exclud(?:e|es|ing)|except(?:\s+for)?|other\s+than)\b[^.\n]{0,80}\b(?:pre-?existing|background)\s+(?:ip|intellectual\s+property|tools?|materials?)\b'
+      - '\b(?:pre-?existing|background)\s+(?:ip|intellectual\s+property)\b[^.\n]{0,80}\b(?:remains?|retained|excluded|property\s+of)\b'
 
   - id: risk.perpetual_confidentiality
     kind: risk
     category: compliance
     severity: low
-    affects: [vendor, contractor, client]
-    description: "Confidentiality obligations survive indefinitely or in perpetuity."
-    explanation: "Indefinite confidentiality obligations create long-term compliance overhead for non-trade-secret information."
-    mitigation: "Limit confidentiality survival to 2-5 years after termination, keeping indefinite survival strictly for statutory trade secrets."
+    basis: commercial_best_practice
+    authority: "Commercial confidentiality best practice"
+    affects: [vendor, contractor, receiving party, licensee]
+    description: "Confidentiality obligations survive indefinitely without an explicit trade-secret distinction."
+    explanation: "Indefinite confidentiality obligations create long-term administrative overhead for routine non-trade-secret business information."
+    mitigation: "Limit general confidentiality survival to 2–5 years after termination, reserving indefinite survival strictly for statutory trade secrets."
     any_of:
       - '\bconfidential(?:ity)?\b[^.\n]{0,80}\b(?:in\s+perpetuity|perpetually|indefinitely|survive\s+forever)\b'
+    none_of:
+      - '\b(?:except|save|other\s+than)\b[^.\n]{0,60}\btrade\s+secrets?\b'
+      - '\btrade\s+secrets?\b[^.\n]{0,60}\b(?:in\s+perpetuity|perpetually|indefinitely|so\s+long\s+as)\b'
 
   # ------------------------------------------------------------------------- #
   # Missing-protection rules (evaluated after clause & risk matching)
@@ -156,38 +187,52 @@ rules:
     kind: missing
     category: financial
     severity: high
-    affects: [vendor, contractor, client]
-    requires_clause_type: liability_indemnification
-    description: "No limitation-of-liability or indemnification clause was detected."
-    explanation: "Without a limitation-of-liability clause, default statutory damages could leave a party exposed to uncapped direct and consequential claims."
-    mitigation: "Add a mutual limitation-of-liability clause capping aggregate liability and excluding indirect or consequential damages."
+    basis: commercial_best_practice
+    authority: "Commercial risk-allocation practice"
+    affects: [vendor, contractor, client, customer]
+    exclude_contract_types: ["Employment Agreement"]
+    description: "No explicit limitation-of-liability cap was detected."
+    explanation: "Indemnity clauses or consequential-damage exclusions alone do not cap direct damages. Without an explicit monetary or fee-based liability cap, parties may face uncapped direct-loss claims depending on governing law and contract facts."
+    mitigation: "Add a mutual limitation-of-liability clause capping aggregate liability (e.g., 12 months of fees paid/payable) alongside clear carve-outs."
+    any_of:
+      - '\b(?:aggregate|total|maximum)\s+(?:cumulative\s+)?liability\b[^.\n]{0,80}\b(?:exceed|capped|limited\s+to)\b'
+      - '\bliability\s+(?:under\s+this\s+agreement\s+)?(?:is|shall\s+be)\s+(?:capped|limited)\s+(?:at|to)\b'
+      - '\bliability\b[^.\n]{0,40}\bshall\s+not\s+exceed\b'
+      - '\b(?:liability\s+cap|cap\s+on\s+liability)\b'
 
   - id: missing.termination
     kind: missing
     category: operational
     severity: high
+    basis: commercial_best_practice
+    authority: "Commercial contract-governance practice"
     affects: [client, vendor]
     requires_clause_type: termination
     description: "No termination clause was detected."
-    explanation: "Without clear termination rights and notice procedures, exiting an underperforming or disputed relationship becomes costly and uncertain."
-    mitigation: "Add explicit termination-for-cause (with cure period) and termination-for-convenience provisions."
+    explanation: "Without clear termination rights, cure periods, and notice procedures, exiting an underperforming or disputed relationship typically becomes costlier and less predictable."
+    mitigation: "Add explicit termination-for-cause (with cure period) and, where appropriate, termination-for-convenience provisions."
 
   - id: missing.governing_law
     kind: missing
     category: legal
     severity: medium
+    basis: commercial_best_practice
+    authority: "Commercial dispute-resolution practice"
     affects: [client, vendor]
     requires_clause_type: governing_law_jurisdiction
     description: "No governing law or dispute-resolution clause was detected."
-    explanation: "Omitting governing law and forum selection can lead to expensive threshold litigation over which courts and laws apply."
-    mitigation: "Specify the governing law and exclusive jurisdiction (or arbitration seat and rules) explicitly."
+    explanation: "Omitting governing law and forum selection can trigger costly threshold disputes over which law and courts govern performance."
+    mitigation: "Specify the governing law and exclusive jurisdiction (or arbitration seat, institution, and rules) explicitly."
 
   - id: missing.confidentiality
     kind: missing
     category: compliance
     severity: medium
+    basis: commercial_best_practice
+    authority: "Commercial information-protection practice"
     affects: [client, vendor]
+    exclude_contract_types: ["Lease / Rental Agreement"]
     requires_clause_type: confidentiality
     description: "No confidentiality or non-disclosure clause was detected."
-    explanation: "Sensitive commercial, technical, or personal information shared under the agreement may lack contractual protection."
-    mitigation: "Include a mutual confidentiality clause with clear definitions, permitted disclosures, and survival period."
+    explanation: "Sensitive commercial, technical, or customer information shared under the agreement may lack explicit contractual non-disclosure protection."
+    mitigation: "Include a mutual confidentiality clause defining covered information, permitted disclosures, standard exclusions, and survival period."

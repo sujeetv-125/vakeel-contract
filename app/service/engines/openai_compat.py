@@ -203,17 +203,23 @@ class OpenAICompatAnalyzer:
         *,
         client: httpx.AsyncClient | None = None,
         api_key_override: str | None = None,
+        base_url_override: str | None = None,
+        model_override: str | None = None,
         owns_client: bool = True,
         semaphore: asyncio.Semaphore | None = None,
         limiter: _RateLimiter | None = None,
+        is_ephemeral: bool = False,
     ) -> None:
-        if not settings.openai_compat_base_url or not settings.openai_compat_model:
+        effective_base = (base_url_override or settings.openai_compat_base_url or "").strip().rstrip("/")
+        effective_model = (model_override or settings.openai_compat_model or "").strip()
+        if not effective_base or not effective_model:
             raise EngineConfigurationError(
-                "OpenAI-compatible engine requires OPENAI_COMPAT_BASE_URL and OPENAI_COMPAT_MODEL."
+                "OpenAI-compatible engine requires OPENAI_COMPAT_BASE_URL and OPENAI_COMPAT_MODEL "
+                "(or per-request X-LLM-Base-URL and X-LLM-Model headers)."
             )
         self._settings = settings
-        self._base_url = settings.openai_compat_base_url.rstrip("/")
-        self._model = settings.openai_compat_model
+        self._base_url = effective_base
+        self._model = effective_model
         # Kept strictly in memory; never logged or persisted.
         self._api_key_override = api_key_override.strip() if api_key_override and api_key_override.strip() else None
         self._client = client
@@ -223,19 +229,32 @@ class OpenAICompatAnalyzer:
             settings.openai_compat_rpm,
             settings.openai_compat_tpm,
         )
+        self.is_ephemeral = is_ephemeral
 
-    def with_api_key(self, api_key: str | None) -> OpenAICompatAnalyzer:
-        """Return a request-scoped view using a caller-supplied key in memory only."""
+    def with_api_key(
+        self,
+        api_key: str | None,
+        *,
+        base_url: str | None = None,
+        model: str | None = None,
+    ) -> OpenAICompatAnalyzer:
+        """Return a request-scoped view using caller-supplied credentials in memory only."""
 
-        if not api_key or not api_key.strip():
+        clean_key = api_key.strip() if api_key and api_key.strip() else None
+        clean_base = base_url.strip().rstrip("/") if base_url and base_url.strip() else None
+        clean_model = model.strip() if model and model.strip() else None
+        if not clean_key and not clean_base and not clean_model:
             return self
         return OpenAICompatAnalyzer(
             self._settings,
             client=self._get_client(),
-            api_key_override=api_key,
+            api_key_override=clean_key or self._api_key_override,
+            base_url_override=clean_base or self._base_url,
+            model_override=clean_model or self._model,
             owns_client=False,
             semaphore=self._semaphore,
             limiter=self._limiter,
+            is_ephemeral=False,
         )
 
     def validate_text(self, text: str) -> None:
@@ -292,7 +311,7 @@ class OpenAICompatAnalyzer:
         kind: AnalysisType,
         text: str,
         perspective: str | None,
-        rule_hints : str | None = None ,
+        rule_hints: str | None = None,
     ) -> SectionResult:
         settings = self._settings
         client = self._get_client()
@@ -305,7 +324,7 @@ class OpenAICompatAnalyzer:
             headers["Authorization"] = f"Bearer {api_key}"
 
         system_msg = self._system_instruction_for(llm_schema)
-        user_msg = build_prompt(kind, text, perspective=perspective,rule_hints=rule_hints)
+        user_msg = build_prompt(kind, text, perspective=perspective, rule_hints=rule_hints)
         est_tokens = _estimate_tokens(system_msg) + _estimate_tokens(user_msg)
         use_json_schema = settings.openai_compat_response_format == "json_schema"
         url = f"{self._base_url}/chat/completions"

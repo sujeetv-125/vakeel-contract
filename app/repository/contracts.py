@@ -64,6 +64,16 @@ async def find_public_by_id(
     )
 
 
+async def find_content_by_id(
+    oid: ObjectId,
+    owner_id: str | None = None,
+) -> dict[str, Any] | None:
+    return await get_contracts_collection().find_one(
+        {"_id": oid, **owner_filter(owner_id)},
+        {"filename": 1, "text_content": 1, "page_offsets": 1},
+    )
+
+
 async def find_for_delete(
     oid: ObjectId,
     owner_id: str | None = None,

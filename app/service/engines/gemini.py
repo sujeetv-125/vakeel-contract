@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import random
+import re
 import time
 from collections import deque
 from typing import Any
@@ -43,6 +44,22 @@ _BLOCKED_FINISH_REASONS = {
     types.FinishReason.RECITATION,
 }
 _TRANSPORT_PACKAGES = {"httpx", "httpx2", "httpcore", "aiohttp", "requests", "urllib3"}
+
+_SECRET_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
+    (re.compile(r"(?i)(bearer\s+)[A-Za-z0-9._~+/=-]{8,}"), r"\1[REDACTED]"),
+    (re.compile(r"(?i)([?&](?:key|api_key|apikey|token)=)[^&\s'\"`]+"), r"\1[REDACTED]"),
+    (re.compile(r"\bAIza[0-9A-Za-z_-]{16,}\b"), "[REDACTED_KEY]"),
+    (re.compile(r"\b(?:sk|gsk|fw|csk|xai)[-_][A-Za-z0-9_-]{12,}\b"), "[REDACTED_KEY]"),
+)
+
+
+def scrub_log_secrets(message: str) -> str:
+    """Redact API keys, bearer tokens, and query-string secrets before logging."""
+
+    cleaned = message
+    for pattern, replacement in _SECRET_PATTERNS:
+        cleaned = pattern.sub(replacement, cleaned)
+    return cleaned
 
 
 def _estimate_tokens(text: str) -> int:
@@ -181,7 +198,7 @@ def _is_retryable(exc: BaseException) -> bool:
 
 
 def _describe(exc: BaseException) -> str:
-    """Detailed description for server logs. May contain provider error text."""
+    """Detailed description for server logs with API-key/token redaction."""
 
     if _is_daily_quota(exc):
         return (
@@ -189,12 +206,13 @@ def _describe(exc: BaseException) -> str:
             "midnight Pacific time. Wait, set GEMINI_FALLBACK_MODEL, or enable billing."
         )
     if isinstance(exc, errors.APIError):
-        return f"Gemini API error {exc.code}: {getattr(exc, 'message', None) or exc}"
+        raw = f"Gemini API error {exc.code}: {getattr(exc, 'message', None) or exc}"
+        return scrub_log_secrets(raw)
     if isinstance(exc, asyncio.TimeoutError):
         return "Request timed out."
     if _is_transport_error(exc):
-        return f"Network error ({exc.__class__.__name__}): {exc}"
-    return str(exc) or exc.__class__.__name__
+        return scrub_log_secrets(f"Network error ({exc.__class__.__name__}): {exc}")
+    return scrub_log_secrets(str(exc) or exc.__class__.__name__)
 
 
 def _public_message(exc: BaseException) -> str:
@@ -205,6 +223,8 @@ def _public_message(exc: BaseException) -> str:
     if isinstance(exc, errors.APIError):
         if exc.code == 429:
             return "The model provider is rate limiting requests. Try again shortly."
+        if exc.code in {401, 403}:
+            return f"The model provider rejected authentication (HTTP {exc.code})."
         if exc.code in {500, 502, 503, 504}:
             return f"The model provider is temporarily unavailable (HTTP {exc.code})."
         return f"The model provider rejected the request (HTTP {exc.code})."
@@ -241,15 +261,60 @@ class GeminiEngine:
         settings: Settings,
         *,
         client: Any | None = None,
+        api_key_override: str | None = None,
+        model_override: str | None = None,
+        semaphore: asyncio.Semaphore | None = None,
+        limiter: _RateLimiter | None = None,
+        is_ephemeral: bool = False,
     ) -> None:
         self._settings = settings
         self._client = client
-        self._semaphore = asyncio.Semaphore(max(1, settings.gemini_max_concurrency))
-        self._limiter = _RateLimiter(settings.gemini_rpm, settings.gemini_tpm)
+        self._api_key_override = (
+            api_key_override.strip()
+            if api_key_override and api_key_override.strip()
+            else None
+        )
+        self._model_override = (
+            model_override.strip()
+            if model_override and model_override.strip()
+            else None
+        )
+        self._semaphore = semaphore or asyncio.Semaphore(max(1, settings.gemini_max_concurrency))
+        self._limiter = limiter or _RateLimiter(settings.gemini_rpm, settings.gemini_tpm)
+        self.is_ephemeral = is_ephemeral
+
+    def with_api_key(
+        self,
+        api_key: str | None,
+        *,
+        model: str | None = None,
+    ) -> GeminiEngine:
+        """Return a request-scoped view using a caller-supplied key/model in memory only."""
+
+        clean_key = api_key.strip() if api_key and api_key.strip() else None
+        clean_model = model.strip() if model and model.strip() else None
+        if not clean_key and not clean_model:
+            return self
+        return GeminiEngine(
+            self._settings,
+            api_key_override=clean_key or self._api_key_override,
+            model_override=clean_model or self._model_override,
+            semaphore=self._semaphore,
+            limiter=self._limiter,
+            is_ephemeral=True,
+        )
+
+    def _effective_api_key(self) -> str | None:
+        if self._api_key_override is not None:
+            return self._api_key_override
+        return self._settings.gemini_api_key_value
+
+    def _effective_model(self) -> str:
+        return self._model_override or self._settings.gemini_model
 
     def _get_client(self) -> Any:
         if self._client is None:
-            api_key = self._settings.gemini_api_key_value
+            api_key = self._effective_api_key()
             if not api_key:
                 raise EngineConfigurationError(
                     "Gemini engine is not configured. Set GEMINI_API_KEY (or GOOGLE_API_KEY)."
@@ -279,29 +344,37 @@ class GeminiEngine:
         kind: AnalysisType,
         text: str,
         perspective: str | None,
-        rule_hints: str | None = None ,
+        rule_hints: str | None = None,
     ) -> SectionResult:
         settings = self._settings
         client = self._get_client()
         llm_schema = LLM_RESPONSE_SCHEMAS[kind]
         public_schema = RESPONSE_SCHEMAS[kind]
-        contents = build_prompt(kind, text, perspective=perspective,rule_hints=rule_hints)
+        contents = build_prompt(kind, text, perspective=perspective, rule_hints=rule_hints)
         est_tokens = _estimate_tokens(SYSTEM_INSTRUCTION) + _estimate_tokens(contents)
+        primary_model = self._effective_model()
+        thinking_cfg = None
+        if settings.gemini_thinking_level and primary_model.lower().startswith(
+            ("gemini-2.5", "gemini-3", "gemini-4")
+        ):
+            thinking_cfg = types.ThinkingConfig(
+                thinking_level=settings.gemini_thinking_level.upper()
+            )
         config = types.GenerateContentConfig(
             system_instruction=SYSTEM_INSTRUCTION,
             response_mime_type="application/json",
             response_schema=llm_schema,
             max_output_tokens=settings.gemini_max_output_tokens,
             store=settings.gemini_store,
-            thinking_config=(
-                types.ThinkingConfig(thinking_level=settings.gemini_thinking_level.upper())
-                if settings.gemini_thinking_level
-                else None
-            ),
+            thinking_config=thinking_cfg,
         )
 
-        models = [settings.gemini_model]
-        if settings.gemini_fallback_model and settings.gemini_fallback_model != settings.gemini_model:
+        models = [primary_model]
+        if (
+            self._model_override is None
+            and settings.gemini_fallback_model
+            and settings.gemini_fallback_model != primary_model
+        ):
             models.append(settings.gemini_fallback_model)
 
         last_exc: BaseException | None = None

@@ -43,6 +43,24 @@ class ContractPublic(BaseModel):
     )
 
 
+class PageOffsetPublic(BaseModel):
+    """1-based PDF page span in character offsets."""
+
+    page: int = Field(ge=1)
+    start: int = Field(ge=0)
+    end: int = Field(ge=0)
+
+
+class ContractContentPublic(BaseModel):
+    """Extracted contract text and optional PDF page spans for evidence highlighting."""
+
+    contract_id: str
+    filename: str
+    char_count: int = Field(ge=0)
+    text_content: str
+    page_offsets: list[PageOffsetPublic] = Field(default_factory=list)
+
+
 class ContractListResponse(BaseModel):
     contracts: list[ContractPublic]
     total: int = Field(default=0, ge=0, description="Contracts matching the query")
@@ -62,6 +80,39 @@ class ContractUploadResponse(BaseModel):
         default=False,
         description="True when an identical file was already uploaded; the existing contract is returned.",
     )
+
+
+class SampleContractPublic(BaseModel):
+    """Metadata for a bundled demo contract available for one-click import."""
+
+    id: str
+    title: str
+    jurisdiction: str
+    description: str
+    filename: str
+    recommended_perspective: str
+    highlights: list[str] = Field(default_factory=list)
+
+
+class SampleListResponse(BaseModel):
+    samples: list[SampleContractPublic] = Field(default_factory=list)
+
+
+class CapabilitiesPublic(BaseModel):
+    """Runtime capabilities exposed to frontends and API clients."""
+
+    app_name: str
+    version: str
+    default_engine: str
+    available_engines: list[str]
+    fallback_to_rules: bool
+    auth_enabled: bool
+    workspace_isolation_enabled: bool
+    allowed_extensions: list[str]
+    max_file_size_mb: int
+    max_pdf_pages: int
+    max_contract_chars: int
+    rule_packs: list[str] = Field(default_factory=list)
 
 
 class AnalysisRunPublic(BaseModel):
@@ -274,7 +325,7 @@ class AnalysisJobRequest(BaseModel):
     )
     engine: Optional[EngineName] = Field(
         default=None,
-        description="Engine override for this run (rules, gemini, or openai_compat).",
+        description="Engine override for this run (rules, gemini, openai_compat, or hybrid).",
     )
 
 
@@ -284,6 +335,7 @@ class AnalysisJobAccepted(BaseModel):
     requested_sections: list[AnalysisType]
     status_url: str
     result_url: str
+
 
 class AnalysisRunRecordPublic(AnalysisRunPublic):
     """Immutable run entry returned by ``GET /analysis/{contract_id}/runs``."""
@@ -324,5 +376,9 @@ class AnalysisComparisonResponse(BaseModel):
     risk_rules_in_both: list[str] = Field(default_factory=list)
     risk_rules_only_in_a: list[str] = Field(default_factory=list)
     risk_rules_only_in_b: list[str] = Field(default_factory=list)
+    risk_categories_a: dict[str, int] = Field(default_factory=dict)
+    risk_categories_b: dict[str, int] = Field(default_factory=dict)
+    risk_descriptions_only_in_a: list[str] = Field(default_factory=list)
+    risk_descriptions_only_in_b: list[str] = Field(default_factory=list)
     warnings_only_in_a: list[str] = Field(default_factory=list)
     warnings_only_in_b: list[str] = Field(default_factory=list)

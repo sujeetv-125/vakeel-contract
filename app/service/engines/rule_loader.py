@@ -10,7 +10,7 @@ from typing import Literal, Optional
 from pydantic import BaseModel, Field, model_validator
 import yaml
 
-from app.service.schemas import ClauseType, RiskCategory, Severity
+from app.service.schemas import ClauseType, RiskBasis, RiskCategory, Severity
 
 
 DEFAULT_RULES_DIR = Path(__file__).resolve().parents[3] / "rules"
@@ -51,6 +51,9 @@ class RuleSpec(BaseModel):
     id: str = Field(min_length=1)
     kind: Literal["clause", "risk", "missing"]
     any_of: list[str] = Field(default_factory=list)
+    none_of: list[str] = Field(default_factory=list)
+    applies_if: list[str] = Field(default_factory=list)
+    exclude_contract_types: list[str] = Field(default_factory=list)
     description: str = Field(min_length=1)
 
     # Clause fields
@@ -59,6 +62,8 @@ class RuleSpec(BaseModel):
     # Risk & missing fields
     category: Optional[RiskCategory] = None
     severity: Optional[Severity] = None
+    basis: Optional[RiskBasis] = None
+    authority: Optional[str] = None
     explanation: Optional[str] = None
     mitigation: Optional[str] = None
     affects: list[str] = Field(default_factory=list)
@@ -98,6 +103,8 @@ class RulePackSpec(BaseModel):
 class CompiledRule:
     spec: RuleSpec
     patterns: tuple[re.Pattern[str], ...]
+    none_of_patterns: tuple[re.Pattern[str], ...] = ()
+    applies_if_patterns: tuple[re.Pattern[str], ...] = ()
 
     @property
     def id(self) -> str:
@@ -165,10 +172,25 @@ def load_rule_set(rules_dir: Path | str = DEFAULT_RULES_DIR) -> CompiledRuleSet:
                 raise RuleLoadError(f"Duplicate rule id '{rule_spec.id}' in {path.name}.")
             seen_ids.add(rule_spec.id)
             patterns = tuple(
-                _compile_bounded_pattern(p, context=f"{path.name}:{rule_spec.id}")
+                _compile_bounded_pattern(p, context=f"{path.name}:{rule_spec.id}:any_of")
                 for p in rule_spec.any_of
             )
-            compiled_rules.append(CompiledRule(spec=rule_spec, patterns=patterns))
+            none_of_patterns = tuple(
+                _compile_bounded_pattern(p, context=f"{path.name}:{rule_spec.id}:none_of")
+                for p in rule_spec.none_of
+            )
+            applies_if_patterns = tuple(
+                _compile_bounded_pattern(p, context=f"{path.name}:{rule_spec.id}:applies_if")
+                for p in rule_spec.applies_if
+            )
+            compiled_rules.append(
+                CompiledRule(
+                    spec=rule_spec,
+                    patterns=patterns,
+                    none_of_patterns=none_of_patterns,
+                    applies_if_patterns=applies_if_patterns,
+                )
+            )
 
         packs.append(
             CompiledRulePack(

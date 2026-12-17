@@ -180,5 +180,5 @@ class TestRulesEngine:
         assert payload["engine"] == "rules"
         assert payload["model"] == "rules"
         assert payload["clauses"]["clauses"]
-        assert payload["risks"]["overall_risk_level"] == "critical"
+        assert payload["risks"]["overall_risk_level"] == "high"
         assert RULES_ENGINE_WARNING in payload["warnings"]

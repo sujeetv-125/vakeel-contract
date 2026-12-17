@@ -7,6 +7,7 @@ from typing import Annotated
 from fastapi import APIRouter, Depends, File, HTTPException, Query, Response, UploadFile
 
 from app.models import (
+    ContractContentPublic,
     ContractListResponse,
     ContractPublic,
     ContractUploadResponse,
@@ -91,6 +92,22 @@ async def list_contracts(
             offset=offset,
         )
     except UploadStorageError as exc:
+        raise _to_http_error(exc) from exc
+
+
+@router.get("/{contract_id}/content", response_model=ContractContentPublic)
+async def get_contract_content(
+    contract_id: str,
+    owner_id: OwnerId = None,
+) -> ContractContentPublic:
+    """Return extracted text and PDF page offsets for verbatim evidence highlighting."""
+
+    try:
+        return await contracts_service.get_contract_content(
+            contract_id,
+            owner_id=owner_id,
+        )
+    except (InvalidContractIdError, ContractNotFoundError, UploadStorageError) as exc:
         raise _to_http_error(exc) from exc
 
 

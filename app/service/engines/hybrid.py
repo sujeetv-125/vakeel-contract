@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import inspect
 import logging
 import re
@@ -165,10 +166,19 @@ class HybridEngine:
         *,
         rules_engine: AnalysisEngine,
         llm_engine: AnalysisEngine,
+        cache_screening: bool = False,
+        is_ephemeral: bool = False,
     ) -> None:
         self._rules = rules_engine
         self._llm = llm_engine
         self.version: str = f"{rules_engine.version}+{llm_engine.version}"
+        self._cache_screening = cache_screening
+        self.is_ephemeral = is_ephemeral or bool(getattr(llm_engine, "is_ephemeral", False))
+        self._screen_lock = asyncio.Lock()
+        self._screen_cache: dict[
+            tuple[str, str | None],
+            tuple[ClauseExtraction | None, RiskAssessment | None],
+        ] = {}
 
     def with_api_key(self, api_key: str | None) -> HybridEngine:
         """Delegate per-request API keys to the underlying LLM engine."""
@@ -177,9 +187,12 @@ class HybridEngine:
             return self
         with_key = getattr(self._llm, "with_api_key", None)
         if callable(with_key):
+            next_llm = with_key(api_key)
             return HybridEngine(
                 rules_engine=self._rules,
-                llm_engine=with_key(api_key),
+                llm_engine=next_llm,
+                cache_screening=self._cache_screening,
+                is_ephemeral=bool(getattr(next_llm, "is_ephemeral", False)),
             )
         return self
 
@@ -189,16 +202,37 @@ class HybridEngine:
             validate(text)
 
     def for_run(self) -> HybridEngine:
-        """Scope the deterministic pre-scanner to a single run so regex scanning happens once."""
+        """Scope deterministic pre-screening to one run so clauses/risks build once."""
 
         rules_for_run = getattr(self._rules, "for_run", None)
         llm_for_run = getattr(self._llm, "for_run", None)
         return HybridEngine(
             rules_engine=rules_for_run() if callable(rules_for_run) else self._rules,
             llm_engine=llm_for_run() if callable(llm_for_run) else self._llm,
+            cache_screening=True,
+            is_ephemeral=self.is_ephemeral,
         )
 
     async def _screen_with_rules(
+        self,
+        text: str,
+        perspective: str | None,
+    ) -> tuple[ClauseExtraction | None, RiskAssessment | None]:
+        key = (text, perspective)
+        if self._cache_screening:
+            cached = self._screen_cache.get(key)
+            if cached is not None:
+                return cached
+            async with self._screen_lock:
+                cached = self._screen_cache.get(key)
+                if cached is not None:
+                    return cached
+                result = await self._run_rules_screening(text, perspective)
+                self._screen_cache[key] = result
+                return result
+        return await self._run_rules_screening(text, perspective)
+
+    async def _run_rules_screening(
         self,
         text: str,
         perspective: str | None,
@@ -246,3 +280,10 @@ class HybridEngine:
             model=llm_result.model,
             warnings=llm_result.warnings,
         )
+
+    async def aclose(self) -> None:
+        if not self.is_ephemeral:
+            return
+        close = getattr(self._llm, "aclose", None)
+        if callable(close):
+            await close()

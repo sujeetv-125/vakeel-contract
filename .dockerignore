@@ -1,23 +1,44 @@
+# Environment files & credentials (root and nested)
+.env
+.env.*
+**/.env
+**/.env.*
+*.pem
+*.key
+*.crt
+*.p12
+*.jks
+credentials*.json
+
+# Version control & editor metadata
 .git
+.gitignore
 .github
+.vscode
+.idea
+
+# Python environments & caches
 .venv
 venv
-env
 __pycache__
+**/__pycache__
 *.py[cod]
 .pytest_cache
 .mypy_cache
 .ruff_cache
 .coverage
 htmlcov
-.env
-.env.*
-!.env.example
-uploads
-data
-tests
-docs
-scripts
-*.md
-Dockerfile
+
+# Frontend build & dependencies (deployed separately)
+frontend/
+
+# Local uploads, tests, docs, and evaluation datasets
+uploads/
+tests/
+docs/
+eval/
+data/
+README.md
+CHANGELOG.md
+SECURITY.md
 docker-compose.yml

@@ -1,13 +1,13 @@
-import logging
-import os
 from contextlib import asynccontextmanager
+import logging
 
-from fastapi import FastAPI, HTTPException, Response
-from fastapi.middleware.cors import CORSMiddleware
+from fastapi import Depends, FastAPI, HTTPException, Request, Response
 
 from app import __version__
 from app.config import (
+    ALLOWED_EXTENSIONS,
     MAX_FILE_SIZE_BYTES,
+    MAX_FILE_SIZE_MB,
     MAX_JSON_BODY_BYTES,
     UPLOAD_BODY_OVERHEAD_BYTES,
     get_settings,
@@ -15,9 +15,17 @@ from app.config import (
 from app.database import close_db, init_db, ping_db
 from app.logging_config import configure_logging
 from app.metrics import metrics_registry
-from app.middleware import MaxBodySizeMiddleware, RequestIdMiddleware
+from app.middleware import (
+    DynamicCORSMiddleware,
+    MaxBodySizeMiddleware,
+    RequestIdMiddleware,
+)
+from app.models import CapabilitiesPublic
+from app.routes.analysis import get_engine_registry
 from app.routes.analysis import router as analysis_router
 from app.routes.contracts import router as contracts_router
+from app.routes.samples import router as samples_router
+from app.security import require_metrics_access
 from app.service.analysis_service import (
     active_background_job_count,
     shutdown_background_jobs,
@@ -31,21 +39,27 @@ logger = logging.getLogger(__name__)
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    settings = get_settings()                # fails fast on invalid configuration
+    settings = get_settings()  # fails fast on invalid configuration
     settings.validate_security_configuration()
     if not settings.auth_enabled:
-        logger.warning(
-            "AUTH_ENABLED=false: the API is running WITHOUT authentication. "
-            "Use this for local experiments only."
-        )
+        if settings.workspace_isolation_enabled:
+            logger.info(
+                "AUTH_ENABLED=false with WORKSPACE_ISOLATION_ENABLED=true: "
+                "public workspace isolation is active."
+            )
+        else:
+            logger.warning(
+                "AUTH_ENABLED=false: the API is running WITHOUT authentication. "
+                "Use this for local experiments only."
+            )
     app.state.engine_registry = EngineRegistry.from_settings(settings)
-    await init_db()                          # runs on startup
+    await init_db()  # runs on startup
     try:
         yield
     finally:
-        await shutdown_background_jobs()     # let running analyses finish or release leases
+        await shutdown_background_jobs()  # let running analyses finish or release leases
         await app.state.engine_registry.aclose()
-        await close_db()                     # runs on shutdown
+        await close_db()  # runs on shutdown
 
 
 app = FastAPI(
@@ -55,24 +69,15 @@ app = FastAPI(
     lifespan=lifespan,
 )
 
-# Optional CORS middleware configured from environment without requiring full settings at import time.
-_raw_cors = os.getenv("CORS_ORIGINS", "")
-_cors_origins = [origin.strip() for origin in _raw_cors.split(",") if origin.strip()]
-if _cors_origins:
-    app.add_middleware(
-        CORSMiddleware,
-        allow_origins=_cors_origins,
-        allow_credentials=False,
-        allow_methods=["GET", "POST", "DELETE", "OPTIONS"],
-        allow_headers=["X-API-Key", "X-LLM-API-Key", "Content-Type"],
-    )
-
-# Middleware added last runs first: request IDs wrap everything, then the size guard.
+# Middleware added last runs outermost:
+# RequestId -> DynamicCORS -> MaxBodySize -> Routes
+# This ensures CORS headers and X-Request-ID are attached even on 413/401/429 responses.
 app.add_middleware(
     MaxBodySizeMiddleware,
     default_limit=MAX_JSON_BODY_BYTES,
     path_limits={"/contracts/upload": MAX_FILE_SIZE_BYTES + UPLOAD_BODY_OVERHEAD_BYTES},
 )
+app.add_middleware(DynamicCORSMiddleware)
 app.add_middleware(RequestIdMiddleware)
 
 
@@ -82,7 +87,35 @@ def root():
         "app_name": "Vakeel Contract API",
         "version": __version__,
         "docs": "/docs",
+        "capabilities": "/capabilities",
     }
+
+
+@app.get("/capabilities", response_model=CapabilitiesPublic, tags=["operations"])
+def capabilities(request: Request) -> CapabilitiesPublic:
+    """Advertise active analysis engines, rule packs, limits, and auth mode."""
+
+    settings = get_settings()
+    registry = get_engine_registry(request)
+    rule_packs: list[str] = []
+    if "rules" in registry.available_engines:
+        rules_engine = registry.resolve("rules")
+        rule_packs = [part for part in rules_engine.version.split("+") if part]
+
+    return CapabilitiesPublic(
+        app_name="Vakeel Contract API",
+        version=__version__,
+        default_engine=registry.default_engine,
+        available_engines=list(registry.available_engines),
+        fallback_to_rules=settings.fallback_to_rules,
+        auth_enabled=settings.auth_enabled,
+        workspace_isolation_enabled=settings.workspace_isolation_enabled,
+        allowed_extensions=sorted(ALLOWED_EXTENSIONS),
+        max_file_size_mb=MAX_FILE_SIZE_MB,
+        max_pdf_pages=settings.max_pdf_pages,
+        max_contract_chars=settings.max_contract_chars,
+        rule_packs=rule_packs,
+    )
 
 
 @app.get("/health", tags=["operations"])
@@ -101,7 +134,11 @@ async def ready():
     return {"status": "ready"}
 
 
-@app.get("/metrics", tags=["operations"])
+@app.get(
+    "/metrics",
+    tags=["operations"],
+    dependencies=[Depends(require_metrics_access)],
+)
 def metrics() -> Response:
     """Prometheus-compatible operational and LLM telemetry endpoint."""
 
@@ -118,3 +155,4 @@ def metrics() -> Response:
 
 app.include_router(contracts_router)
 app.include_router(analysis_router)
+app.include_router(samples_router)

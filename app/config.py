@@ -2,7 +2,7 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Literal, Optional
 
-from pydantic import AliasChoices, Field, SecretStr, field_validator
+from pydantic import AliasChoices, Field, SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -12,7 +12,7 @@ PROJECT_ROOT = BASE_DIR.parent
 
 
 # File upload configuration
-ALLOWED_EXTENSIONS = {".pdf", ".txt",".docx"}
+ALLOWED_EXTENSIONS = {".pdf", ".txt", ".docx"}
 
 MAX_FILE_SIZE_MB = 10
 MAX_FILE_SIZE_BYTES = MAX_FILE_SIZE_MB * 1024 * 1024
@@ -25,11 +25,13 @@ MAX_JSON_BODY_BYTES = 1024 * 1024
 MIN_API_KEY_LENGTH = 16
 
 UPLOAD_DIR = PROJECT_ROOT / "uploads"
+SAMPLES_DIR = PROJECT_ROOT / "samples"
 
 DEFAULT_GEMINI_MODEL = "gemini-3.8-flash"
 
-AnalyzerChoice = Literal["auto", "rules", "gemini", "openai_compat","hybrid"]
+AnalyzerChoice = Literal["auto", "rules", "gemini", "openai_compat", "hybrid"]
 OpenAIResponseFormat = Literal["json_object", "json_schema"]
+_VALID_THINKING_LEVELS = {"minimal", "low", "medium", "high", "xhigh"}
 
 
 class ConfigurationError(RuntimeError):
@@ -39,15 +41,13 @@ class ConfigurationError(RuntimeError):
 class Settings(BaseSettings):
     """Application settings, validated once during startup.
 
-    Dotenv files are read from ``app/.env`` and then the project root, so root
-    values win when both files define the same key.
+    Dotenv configuration is read exclusively from the project root ``.env``
+    (never from inside the ``app/`` package directory) to eliminate any risk of
+    secrets living inside packaged code directories.
     """
 
     model_config = SettingsConfigDict(
-        env_file=(
-            str(BASE_DIR / ".env"),
-            str(PROJECT_ROOT / ".env"),
-        ),
+        env_file=str(PROJECT_ROOT / ".env"),
         env_file_encoding="utf-8",
         extra="ignore",
         case_sensitive=False,
@@ -74,6 +74,14 @@ class Settings(BaseSettings):
         default=True,
         validation_alias="AUTH_ENABLED",
         description="Require an X-API-Key header on contract and analysis routes.",
+    )
+    workspace_isolation_enabled: bool = Field(
+        default=False,
+        validation_alias="WORKSPACE_ISOLATION_ENABLED",
+        description=(
+            "When AUTH_ENABLED=false, isolate public browser visitors by the "
+            "X-Workspace-ID header so demo uploads never collide or leak across sessions."
+        ),
     )
     api_keys: Optional[SecretStr] = Field(
         default=None,
@@ -138,6 +146,11 @@ class Settings(BaseSettings):
         validation_alias="METRICS_ENABLED",
         description="Expose Prometheus-compatible metrics on GET /metrics.",
     )
+    metrics_require_auth: bool = Field(
+        default=True,
+        validation_alias="METRICS_REQUIRE_AUTH",
+        description="Require X-API-Key on GET /metrics whenever AUTH_ENABLED=true.",
+    )
     sse_poll_interval_seconds: float = Field(
         default=0.5,
         gt=0,
@@ -150,7 +163,7 @@ class Settings(BaseSettings):
     analyzer: AnalyzerChoice = Field(
         default="auto",
         validation_alias="ANALYZER",
-        description="Default analysis engine: auto, rules, gemini, or openai_compat , or hybrid",
+        description="Default analysis engine: auto, rules, gemini, openai_compat, or hybrid.",
     )
     fallback_to_rules: bool = Field(
         default=True,
@@ -318,6 +331,28 @@ class Settings(BaseSettings):
             value = value.strip()
             return value or None
         return value
+
+    @field_validator("gemini_thinking_level")
+    @classmethod
+    def _validate_thinking_level(cls, value: Optional[str]) -> Optional[str]:
+        if value is None:
+            return None
+        lowered = value.lower()
+        if lowered not in _VALID_THINKING_LEVELS:
+            allowed = ", ".join(sorted(_VALID_THINKING_LEVELS))
+            raise ValueError(f"GEMINI_THINKING_LEVEL must be one of: {allowed}.")
+        return lowered.upper()
+
+    @model_validator(mode="after")
+    def _validate_model_thinking_compatibility(self) -> "Settings":
+        if self.gemini_thinking_level == "MINIMAL":
+            model_lower = self.gemini_model.lower()
+            if model_lower.startswith(("gemini-3.8", "gemini-4")):
+                raise ValueError(
+                    f"GEMINI_THINKING_LEVEL=MINIMAL is not supported by {self.gemini_model}; "
+                    "use LOW, MEDIUM, or HIGH."
+                )
+        return self
 
     @field_validator("openai_compat_base_url", mode="before")
     @classmethod

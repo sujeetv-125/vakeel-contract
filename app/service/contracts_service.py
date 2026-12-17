@@ -11,7 +11,6 @@ import uuid
 
 from bson import ObjectId
 from pymongo.errors import DuplicateKeyError, PyMongoError
-from app.repository import analysis_runs as analysis_runs_repo
 from starlette.concurrency import run_in_threadpool
 
 from app.config import (
@@ -21,11 +20,14 @@ from app.config import (
     get_settings,
 )
 from app.models import (
+    ContractContentPublic,
     ContractListResponse,
     ContractPublic,
     ContractUploadResponse,
+    PageOffsetPublic,
 )
 from app.repository import analysis as analysis_repo
+from app.repository import analysis_runs as analysis_runs_repo
 from app.repository import contracts as contracts_repo
 from app.service.document_parser import (
     DocumentParseError,
@@ -129,7 +131,7 @@ def _clean_filename(raw_filename: str | None) -> str:
 def _validated_extension(filename: str) -> str:
     extension = Path(filename).suffix.lower()
     if extension not in {ext.lower() for ext in ALLOWED_EXTENSIONS}:
-        raise UploadValidationError("Only PDF ,DOCX and TXT files are allowed.")
+        raise UploadValidationError("Only PDF, DOCX, and TXT files are allowed.")
     return extension
 
 
@@ -340,6 +342,46 @@ async def get_contract(
     if document is None:
         raise ContractNotFoundError("Contract not found.")
     return to_public_contract(document)
+
+
+async def get_contract_content(
+    contract_id: str,
+    *,
+    owner_id: str | None = None,
+) -> ContractContentPublic:
+    """Return extracted text and PDF page offsets for client-side evidence highlighting."""
+
+    oid = parse_contract_id(contract_id)
+    try:
+        document = await contracts_repo.find_content_by_id(oid, owner_id)
+    except PyMongoError as exc:
+        logger.exception("Failed to retrieve contract content")
+        raise UploadStorageError("Could not retrieve contract content.") from exc
+
+    if document is None:
+        raise ContractNotFoundError("Contract not found.")
+
+    text = str(document.get("text_content") or "")
+    raw_offsets = document.get("page_offsets")
+    offsets: list[PageOffsetPublic] = []
+    if isinstance(raw_offsets, list):
+        for span in raw_offsets:
+            if not isinstance(span, dict):
+                continue
+            page = span.get("page")
+            start = span.get("start")
+            end = span.get("end")
+            if isinstance(page, int) and isinstance(start, int) and isinstance(end, int):
+                if page >= 1 and start >= 0 and end >= start:
+                    offsets.append(PageOffsetPublic(page=page, start=start, end=end))
+
+    return ContractContentPublic(
+        contract_id=str(oid),
+        filename=str(document.get("filename") or ""),
+        char_count=len(text),
+        text_content=text,
+        page_offsets=offsets,
+    )
 
 
 async def delete_contract(

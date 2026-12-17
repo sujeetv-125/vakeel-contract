@@ -244,6 +244,7 @@ class RiskHit:
 
 @dataclass(frozen=True)
 class _AnalysisBundle:
+    contract_type: str
     segments: list[ContractSegment]
     clause_hits: list[ClauseHit]
     risk_hits: list[RiskHit]
@@ -481,6 +482,8 @@ class RulesEngine:
         return _RunScopedRulesEngine(self)
 
     def _scan(self, text: str, perspective: str | None) -> _AnalysisBundle:
+        contract_type = _detect_contract_type(text)
+        contract_type_key = contract_type.casefold()
         segments = segment_contract(text)
         flat_segments = [(segment, _flatten_line_wraps(segment.text)) for segment in segments]
         active_packs = tuple(
@@ -501,6 +504,10 @@ class RulesEngine:
                 clause_type = rule.spec.clause_type
                 assert clause_type is not None
                 if (clause_type, segment.start) in seen_clause_seg:
+                    continue
+                if rule.none_of_patterns and any(
+                    guard.search(flat_text) is not None for guard in rule.none_of_patterns
+                ):
                     continue
                 for pattern in rule.patterns:
                     match = pattern.search(flat_text)
@@ -530,6 +537,10 @@ class RulesEngine:
             for rule in risk_rules:
                 if (rule.id, segment.start) in seen_risk_seg:
                     continue
+                if rule.none_of_patterns and any(
+                    guard.search(flat_text) is not None for guard in rule.none_of_patterns
+                ):
+                    continue
                 for pattern in rule.patterns:
                     match = pattern.search(flat_text)
                     if match is not None:
@@ -556,6 +567,19 @@ class RulesEngine:
                         break
 
         for rule in missing_rules:
+            excluded = {ct.casefold() for ct in rule.spec.exclude_contract_types}
+            if contract_type_key in excluded:
+                continue
+
+            if rule.applies_if_patterns:
+                applies = any(
+                    pattern.search(flat_text) is not None
+                    for _, flat_text in flat_segments
+                    for pattern in rule.applies_if_patterns
+                )
+                if not applies:
+                    continue
+
             req_type = rule.spec.requires_clause_type
             is_missing = False
             if req_type is not None:
@@ -597,6 +621,7 @@ class RulesEngine:
         )
 
         return _AnalysisBundle(
+            contract_type=contract_type,
             segments=segments,
             clause_hits=clause_hits,
             risk_hits=risk_hits,
@@ -633,6 +658,8 @@ class RulesEngine:
                 mitigation=hit.rule.spec.mitigation
                 or "Review this provision with qualified legal counsel.",
                 rule_id=hit.rule.id,
+                basis=hit.rule.spec.basis,
+                authority=hit.rule.spec.authority,
             )
             for hit in bundle.risk_hits
         ]
@@ -642,9 +669,11 @@ class RulesEngine:
         has_high = any(r.severity is Severity.HIGH for r in risks)
         has_medium = any(r.severity is Severity.MEDIUM for r in risks)
 
-        if has_critical or score >= 9:
+        # Reserve CRITICAL overall risk for contracts with at least one critical finding,
+        # keeping deterministic severity aligned with the LLM rubric in app/service/prompt.py.
+        if has_critical:
             overall = Severity.CRITICAL
-        elif has_high or score >= 5:
+        elif has_high or score >= 6:
             overall = Severity.HIGH
         elif has_medium or score >= 2:
             overall = Severity.MEDIUM
@@ -673,7 +702,7 @@ class RulesEngine:
         )
 
     def _build_general(self, text: str, bundle: _AnalysisBundle) -> GeneralAnalysis:
-        contract_type = _detect_contract_type(text)
+        contract_type = bundle.contract_type
         parties = _extract_parties(text)
         effective_date = _extract_effective_date(text)
         key_terms = _extract_key_terms(bundle.segments)
@@ -726,7 +755,7 @@ class RulesEngine:
         )
 
     def _build_summary(self, text: str, bundle: _AnalysisBundle) -> ContractSummary:
-        contract_type = _detect_contract_type(text)
+        contract_type = bundle.contract_type
         parties = _extract_parties(text)
         effective_date = _extract_effective_date(text)
         key_terms = [

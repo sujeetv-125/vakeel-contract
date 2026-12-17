@@ -19,8 +19,8 @@ from app.database import (
     lease_deadline_expression,
     stale_lease_expression,
 )
-from app.repository import contracts as contracts_repo
 from app.repository import analysis_runs as analysis_runs_repo
+from app.repository import contracts as contracts_repo
 from app.service.errors import (
     AnalysisConflictError,
     AnalysisLeaseLost,
@@ -58,6 +58,20 @@ class DeleteLock:
     contract_id: str
     run_id: str
     fence: int
+
+
+def has_analysis_results(document: dict[str, Any] | None) -> bool:
+    """Return True only when ``document`` holds persisted analysis data (not a bare lease shell)."""
+
+    if not isinstance(document, dict):
+        return False
+    if any(isinstance(document.get(section), dict) for section in _RESULT_SECTIONS):
+        return True
+    if document.get("status") is not None:
+        return True
+    if isinstance(document.get("last_run"), dict):
+        return True
+    return False
 
 
 def _claim_update_pipeline(run_id: str) -> list[dict[str, Any]]:

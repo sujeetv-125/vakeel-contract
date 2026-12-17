@@ -57,31 +57,31 @@
     "potential_risks": [
       {
         "concern": "Allows immediate termination at sole discretion without cause or notice.",
-        "explanation": "Unilateral termination without cause or adequate notice creates sudden operational disruption and stranded investment.",
+        "explanation": "Unilateral termination without cause or adequate notice generally creates sudden operational disruption, stranded investment, and unpaid work-in-progress exposure. Mutual notice-based termination for convenience is distinct and typically lower risk.",
         "clause_reference": "2",
         "rule_id": "risk.unilateral_termination"
       },
       {
         "concern": "Post-termination non-compete restriction may be void under Section 27 of the Indian Contract Act, 1872.",
-        "explanation": "Under Section 27 of the Indian Contract Act, 1872, agreements in restraint of trade are generally void beyond the narrow statutory exception for the sale of goodwill of a business; post-termination non-compete covenants are typically unenforceable in Indian courts.",
+        "explanation": "Under Section 27 of the Indian Contract Act, 1872 (as applied in Percept D'Mark v. Zaheer Khan, 2006, and distinguished from during-term covenants and reasonable retention bonds in Vijaya Bank v. Prashant B. Narnaware, 2025 INSC 691), post-termination restraints of trade are generally void beyond the narrow statutory Exception 1 for the sale of goodwill of a business.",
         "clause_reference": "4",
         "rule_id": "in.risk.post_termination_non_compete"
       },
       {
-        "concern": "Unilateral appointment of a sole arbitrator conflicts with Section 12(5) of the Arbitration and Conciliation Act, 1996.",
-        "explanation": "Indian Supreme Court precedent under Section 12(5) and the Seventh Schedule of the Arbitration and Conciliation Act, 1996 invalidates clauses giving one interested party the unilateral right to appoint a sole arbitrator.",
+        "concern": "Unilateral arbitrator appointment or curated-panel clause conflicts with Sections 12(5) and 18 of the Arbitration and Conciliation Act, 1996.",
+        "explanation": "Supreme Court jurisprudence culminating in the 5-Judge Constitution Bench ruling in Central Organisation for Railway Electrification (CORE) v. ECI-SPIC-SMO-MCML (JV) (2024 INSC 857) holds that unilateral sole-arbitrator appointments and clauses forcing a counterparty to choose from a unilaterally curated panel generally undermine impartiality and equal treatment under Sections 12(5) and 18, absent an express post-dispute written waiver under the Section 12(5) proviso.",
         "clause_reference": "5",
         "rule_id": "in.risk.unilateral_arbitrator_appointment"
       },
       {
-        "concern": "No limitation-of-liability or indemnification clause was detected.",
-        "explanation": "Without a limitation-of-liability clause, default statutory damages could leave a party exposed to uncapped direct and consequential claims.",
+        "concern": "No explicit limitation-of-liability cap was detected.",
+        "explanation": "Indemnity clauses or consequential-damage exclusions alone do not cap direct damages. Without an explicit monetary or fee-based liability cap, parties may face uncapped direct-loss claims depending on governing law and contract facts.",
         "clause_reference": null,
         "rule_id": "missing.liability_cap"
       },
       {
-        "concern": "Confidentiality obligations survive indefinitely or in perpetuity.",
-        "explanation": "Indefinite confidentiality obligations create long-term compliance overhead for non-trade-secret information.",
+        "concern": "Confidentiality obligations survive indefinitely without an explicit trade-secret distinction.",
+        "explanation": "Indefinite confidentiality obligations create long-term administrative overhead for routine non-trade-secret business information.",
         "clause_reference": "3",
         "rule_id": "risk.perpetual_confidentiality"
       }
@@ -135,48 +135,58 @@
         "severity": "high",
         "description": "Allows immediate termination at sole discretion without cause or notice.",
         "clause_number": "2",
-        "explanation": "Unilateral termination without cause or adequate notice creates sudden operational disruption and stranded investment.",
-        "mitigation": "Request a mutual notice period (e.g., 30 days) and payment for work completed or committed costs.",
-        "rule_id": "risk.unilateral_termination"
+        "explanation": "Unilateral termination without cause or adequate notice generally creates sudden operational disruption, stranded investment, and unpaid work-in-progress exposure. Mutual notice-based termination for convenience is distinct and typically lower risk.",
+        "mitigation": "Request a mutual notice period (e.g., 30 days) and payment for work completed or committed non-cancellable costs.",
+        "rule_id": "risk.unilateral_termination",
+        "basis": "heuristic_indicator",
+        "authority": "Commercial contract-review heuristic"
       },
       {
         "category": "legal",
         "severity": "high",
         "description": "Post-termination non-compete restriction may be void under Section 27 of the Indian Contract Act, 1872.",
         "clause_number": "4",
-        "explanation": "Under Section 27 of the Indian Contract Act, 1872, agreements in restraint of trade are generally void beyond the narrow statutory exception for the sale of goodwill of a business; post-termination non-compete covenants are typically unenforceable in Indian courts.",
-        "mitigation": "Replace post-termination non-competes with narrowly tailored confidentiality, IP protection, and reasonable non-solicitation covenants, and consult Indian counsel.",
-        "rule_id": "in.risk.post_termination_non_compete"
+        "explanation": "Under Section 27 of the Indian Contract Act, 1872 (as applied in Percept D'Mark v. Zaheer Khan, 2006, and distinguished from during-term covenants and reasonable retention bonds in Vijaya Bank v. Prashant B. Narnaware, 2025 INSC 691), post-termination restraints of trade are generally void beyond the narrow statutory Exception 1 for the sale of goodwill of a business.",
+        "mitigation": "Replace post-termination non-competes with narrowly tailored confidentiality, IP protection, and reasonable non-solicitation covenants, and verify any goodwill-sale exception with Indian counsel.",
+        "rule_id": "in.risk.post_termination_non_compete",
+        "basis": "statutory_requirement",
+        "authority": "Indian Contract Act, 1872 · s. 27"
       },
       {
         "category": "legal",
         "severity": "high",
-        "description": "Unilateral appointment of a sole arbitrator conflicts with Section 12(5) of the Arbitration and Conciliation Act, 1996.",
+        "description": "Unilateral arbitrator appointment or curated-panel clause conflicts with Sections 12(5) and 18 of the Arbitration and Conciliation Act, 1996.",
         "clause_number": "5",
-        "explanation": "Indian Supreme Court precedent under Section 12(5) and the Seventh Schedule of the Arbitration and Conciliation Act, 1996 invalidates clauses giving one interested party the unilateral right to appoint a sole arbitrator.",
-        "mitigation": "Provide for mutual appointment of a sole arbitrator, a three-member tribunal where each party appoints one arbitrator, or appointment by an independent arbitral institution.",
-        "rule_id": "in.risk.unilateral_arbitrator_appointment"
+        "explanation": "Supreme Court jurisprudence culminating in the 5-Judge Constitution Bench ruling in Central Organisation for Railway Electrification (CORE) v. ECI-SPIC-SMO-MCML (JV) (2024 INSC 857) holds that unilateral sole-arbitrator appointments and clauses forcing a counterparty to choose from a unilaterally curated panel generally undermine impartiality and equal treatment under Sections 12(5) and 18, absent an express post-dispute written waiver under the Section 12(5) proviso.",
+        "mitigation": "Provide for mutual appointment of a sole arbitrator, a balanced three-member tribunal where each party appoints one arbitrator, or independent institutional appointment.",
+        "rule_id": "in.risk.unilateral_arbitrator_appointment",
+        "basis": "statutory_requirement",
+        "authority": "Arbitration & Conciliation Act, 1996 · ss. 12(5), 18"
       },
       {
         "category": "financial",
         "severity": "high",
-        "description": "No limitation-of-liability or indemnification clause was detected.",
+        "description": "No explicit limitation-of-liability cap was detected.",
         "clause_number": null,
-        "explanation": "Without a limitation-of-liability clause, default statutory damages could leave a party exposed to uncapped direct and consequential claims.",
-        "mitigation": "Add a mutual limitation-of-liability clause capping aggregate liability and excluding indirect or consequential damages.",
-        "rule_id": "missing.liability_cap"
+        "explanation": "Indemnity clauses or consequential-damage exclusions alone do not cap direct damages. Without an explicit monetary or fee-based liability cap, parties may face uncapped direct-loss claims depending on governing law and contract facts.",
+        "mitigation": "Add a mutual limitation-of-liability clause capping aggregate liability (e.g., 12 months of fees paid/payable) alongside clear carve-outs.",
+        "rule_id": "missing.liability_cap",
+        "basis": "commercial_best_practice",
+        "authority": "Commercial risk-allocation practice"
       },
       {
         "category": "compliance",
         "severity": "low",
-        "description": "Confidentiality obligations survive indefinitely or in perpetuity.",
+        "description": "Confidentiality obligations survive indefinitely without an explicit trade-secret distinction.",
         "clause_number": "3",
-        "explanation": "Indefinite confidentiality obligations create long-term compliance overhead for non-trade-secret information.",
-        "mitigation": "Limit confidentiality survival to 2-5 years after termination, keeping indefinite survival strictly for statutory trade secrets.",
-        "rule_id": "risk.perpetual_confidentiality"
+        "explanation": "Indefinite confidentiality obligations create long-term administrative overhead for routine non-trade-secret business information.",
+        "mitigation": "Limit general confidentiality survival to 2–5 years after termination, reserving indefinite survival strictly for statutory trade secrets.",
+        "rule_id": "risk.perpetual_confidentiality",
+        "basis": "commercial_best_practice",
+        "authority": "Commercial confidentiality best practice"
       }
     ],
-    "overall_risk_level": "critical",
+    "overall_risk_level": "high",
     "overall_rationale": "Rule-based screening (core, in) flagged 5 issue(s): 0 critical, 4 high, 0 medium, 1 low."
   },
   "summary": {

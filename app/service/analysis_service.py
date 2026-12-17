@@ -3,11 +3,11 @@
 from __future__ import annotations
 
 import asyncio
-import logging
-from typing import Any
 from collections.abc import AsyncIterator
 import json
-from app.service.report_exporter import render_markdown_report
+import logging
+import time
+from typing import Any
 
 from bson import ObjectId
 from pymongo.errors import PyMongoError
@@ -41,12 +41,14 @@ from app.service.errors import (
     InvalidContractInput,
 )
 from app.service.orchestrator import analyze_contract
+from app.service.report_exporter import render_markdown_report
 from app.service.schemas import AnalysisType, EngineName
 
 
 logger = logging.getLogger(__name__)
 
 ANALYSIS_LEASE_RENEW_INTERVAL = 30.0
+SSE_KEEPALIVE_INTERVAL_SECONDS = 15.0
 
 # Strong references to running background jobs plus an in-flight slot reservation
 # counter so concurrent requests cannot race past MAX_CONCURRENT_JOBS across awaits.
@@ -78,10 +80,28 @@ def resolve_engines(
     requested_engine: EngineName | None,
     *,
     llm_api_key: str | None = None,
+    llm_base_url: str | None = None,
+    llm_model: str | None = None,
 ) -> tuple[AnalysisEngine, AnalysisEngine | None]:
     active_registry = registry or EngineRegistry.from_settings(get_settings())
-    primary = active_registry.resolve(requested_engine, api_key=llm_api_key)
+    primary = active_registry.resolve(
+        requested_engine,
+        api_key=llm_api_key,
+        base_url=llm_base_url,
+        model=llm_model,
+    )
     return primary, active_registry.fallback_engine(primary)
+
+
+async def _close_ephemeral_engine(engine: AnalysisEngine) -> None:
+    if not getattr(engine, "is_ephemeral", False):
+        return
+    close = getattr(engine, "aclose", None)
+    if callable(close):
+        try:
+            await close()
+        except Exception:  # noqa: BLE001 - best-effort cleanup
+            logger.exception("Failed to close ephemeral analysis engine")
 
 
 async def load_contract_text(oid: ObjectId, owner_id: str | None) -> str:
@@ -224,6 +244,7 @@ async def execute_run(
                     lease.contract_id,
                     lease.run_id,
                 )
+            await _close_ephemeral_engine(engine)
 
 
 async def run_sync_analysis(
@@ -233,16 +254,26 @@ async def run_sync_analysis(
     perspective: str | None = None,
     requested_engine: EngineName | None = None,
     llm_api_key: str | None = None,
+    llm_base_url: str | None = None,
+    llm_model: str | None = None,
     owner_id: str | None = None,
     registry: EngineRegistry | None = None,
 ) -> AnalysisPublic:
     oid = parse_contract_id(contract_id)
     requested = list(dict.fromkeys(types or list(AnalysisType)))
     engine, fallback_engine = resolve_engines(
-        registry, requested_engine, llm_api_key=llm_api_key
+        registry,
+        requested_engine,
+        llm_api_key=llm_api_key,
+        llm_base_url=llm_base_url,
+        llm_model=llm_model,
     )
-    text = await load_contract_text(oid, owner_id)
-    lease = await analysis_repo.claim_lease(oid, owner_id=owner_id)
+    try:
+        text = await load_contract_text(oid, owner_id)
+        lease = await analysis_repo.claim_lease(oid, owner_id=owner_id)
+    except BaseException:
+        await _close_ephemeral_engine(engine)
+        raise
     return await execute_run(
         lease, text, requested, perspective, engine, fallback_engine
     )
@@ -294,6 +325,8 @@ async def start_background_job(
     perspective: str | None = None,
     requested_engine: EngineName | None = None,
     llm_api_key: str | None = None,
+    llm_base_url: str | None = None,
+    llm_model: str | None = None,
     owner_id: str | None = None,
     registry: EngineRegistry | None = None,
 ) -> AnalysisJobAccepted:
@@ -305,10 +338,15 @@ async def start_background_job(
     canonical_id = str(oid)
     requested = list(dict.fromkeys(types or list(AnalysisType)))
     engine, fallback_engine = resolve_engines(
-        registry, requested_engine, llm_api_key=llm_api_key
+        registry,
+        requested_engine,
+        llm_api_key=llm_api_key,
+        llm_base_url=llm_base_url,
+        llm_model=llm_model,
     )
 
     if _reserved_jobs + len(_background_tasks) >= get_settings().max_concurrent_jobs:
+        await _close_ephemeral_engine(engine)
         raise AnalysisCapacityError(
             "Too many analyses are running right now. Retry shortly.",
             retry_after=30,
@@ -340,6 +378,7 @@ async def start_background_job(
     finally:
         if not slot_handed_off:
             _reserved_jobs -= 1
+            await _close_ephemeral_engine(engine)
 
     return AnalysisJobAccepted(
         contract_id=canonical_id,
@@ -373,8 +412,10 @@ async def get_analysis_status(
     try:
         if not await contracts_repo.exists_for_owner(oid, owner_id):
             raise ContractNotFoundError("Contract not found.")
-        in_progress = await analysis_repo.has_active_lease(canonical_id)
-        document = await analysis_repo.find_status_document(canonical_id)
+        in_progress, document = await asyncio.gather(
+            analysis_repo.has_active_lease(canonical_id),
+            analysis_repo.find_status_document(canonical_id),
+        )
     except PyMongoError as exc:
         logger.error("Failed to load analysis status: %s", exc.__class__.__name__)
         raise DatabaseUnavailableError("The analysis service is temporarily unavailable.") from exc
@@ -402,10 +443,12 @@ async def get_analysis(
         logger.error("Failed to load analysis: %s", exc.__class__.__name__)
         raise DatabaseUnavailableError("The analysis service is temporarily unavailable.") from exc
 
-    if document is None:
+    if not analysis_repo.has_analysis_results(document):
         raise AnalysisNotFoundError("No analysis found for this contract.")
 
+    assert document is not None
     return AnalysisPublic.from_document(document)
+
 
 def _to_run_record(document: dict[str, Any]) -> AnalysisRunRecordPublic:
     return AnalysisRunRecordPublic.model_validate(
@@ -440,26 +483,37 @@ def _clause_types_in_snapshot(doc: dict[str, Any]) -> set[str]:
 
 def _risk_summary_in_snapshot(
     doc: dict[str, Any],
-) -> tuple[str | None, int, SeverityCounts, set[str]]:
+) -> tuple[str | None, int, SeverityCounts, set[str], dict[str, int], dict[str, str]]:
     risks_block = doc.get("risks")
     if not isinstance(risks_block, dict):
-        return None, 0, SeverityCounts(), set()
+        return None, 0, SeverityCounts(), set(), {}, {}
     items = [item for item in (risks_block.get("risks") or []) if isinstance(item, dict)]
     counts = {"critical": 0, "high": 0, "medium": 0, "low": 0}
+    categories: dict[str, int] = {}
     rule_ids: set[str] = set()
+    descriptions: dict[str, str] = {}
     for item in items:
         sev = str(item.get("severity") or "").lower()
         if sev in counts:
             counts[sev] += 1
+        category = str(item.get("category") or "").lower()
+        if category:
+            categories[category] = categories.get(category, 0) + 1
         rule_id = item.get("rule_id")
         if isinstance(rule_id, str) and rule_id:
             rule_ids.add(rule_id)
+        desc = str(item.get("description") or "").strip()
+        if desc:
+            key = " ".join(desc.casefold().split())
+            descriptions.setdefault(key, desc)
     overall = risks_block.get("overall_risk_level")
     return (
         str(overall) if overall is not None else None,
         len(items),
         SeverityCounts(**counts),
         rule_ids,
+        categories,
+        descriptions,
     )
 
 
@@ -520,8 +574,8 @@ async def compare_analysis_runs(
 
     clauses_a = _clause_types_in_snapshot(doc_a)
     clauses_b = _clause_types_in_snapshot(doc_b)
-    overall_a, risk_count_a, sev_a, rules_a = _risk_summary_in_snapshot(doc_a)
-    overall_b, risk_count_b, sev_b, rules_b = _risk_summary_in_snapshot(doc_b)
+    overall_a, risk_count_a, sev_a, rules_a, cats_a, descs_a = _risk_summary_in_snapshot(doc_a)
+    overall_b, risk_count_b, sev_b, rules_b, cats_b, descs_b = _risk_summary_in_snapshot(doc_b)
     warnings_a = {str(w) for w in (doc_a.get("warnings") or [])}
     warnings_b = {str(w) for w in (doc_b.get("warnings") or [])}
 
@@ -541,9 +595,18 @@ async def compare_analysis_runs(
         risk_rules_in_both=sorted(rules_a & rules_b),
         risk_rules_only_in_a=sorted(rules_a - rules_b),
         risk_rules_only_in_b=sorted(rules_b - rules_a),
+        risk_categories_a=cats_a,
+        risk_categories_b=cats_b,
+        risk_descriptions_only_in_a=[
+            descs_a[k] for k in sorted(set(descs_a) - set(descs_b))
+        ],
+        risk_descriptions_only_in_b=[
+            descs_b[k] for k in sorted(set(descs_b) - set(descs_a))
+        ],
         warnings_only_in_a=sorted(warnings_a - warnings_b),
         warnings_only_in_b=sorted(warnings_b - warnings_a),
     )
+
 
 def active_background_job_count() -> int:
     """Return the number of background analysis tasks currently running in this process."""
@@ -570,9 +633,10 @@ async def export_analysis_markdown(
         logger.error("Failed to export analysis: %s", exc.__class__.__name__)
         raise DatabaseUnavailableError("The analysis service is temporarily unavailable.") from exc
 
-    if document is None:
+    if not analysis_repo.has_analysis_results(document):
         raise AnalysisNotFoundError("No analysis found for this contract.")
 
+    assert document is not None
     public = AnalysisPublic.from_document(document)
     source_name = str(contract.get("filename") or "") or None
     markdown = render_markdown_report(public, filename=source_name)
@@ -586,21 +650,36 @@ async def stream_analysis_events(
     owner_id: str | None = None,
     max_events: int = 240,
 ) -> AsyncIterator[str]:
-    """Yield Server-Sent Events (SSE) tracking an analysis job until it reaches a terminal state."""
+    """Yield Server-Sent Events (SSE) tracking an analysis job until a terminal state."""
 
     initial = await get_analysis_status(contract_id, owner_id=owner_id)
     poll_interval = get_settings().sse_poll_interval_seconds
     last_payload: str | None = None
+    last_emitted = time.monotonic()
 
     current = initial
     for _ in range(max_events):
+        now = time.monotonic()
         serialized = json.dumps(current.model_dump(mode="json"))
         if serialized != last_payload:
             yield f"event: status\ndata: {serialized}\n\n"
             last_payload = serialized
+            last_emitted = now
+        elif now - last_emitted >= SSE_KEEPALIVE_INTERVAL_SECONDS:
+            yield ": keepalive\n\n"
+            last_emitted = now
 
         if current.state != "in_progress":
             return
 
         await asyncio.sleep(poll_interval)
         current = await get_analysis_status(contract_id, owner_id=owner_id)
+
+    timeout_payload = json.dumps(
+        {
+            "contract_id": current.contract_id,
+            "state": current.state,
+            "detail": "Event stream reached poll limit; reconnect or poll /status.",
+        }
+    )
+    yield f"event: timeout\ndata: {timeout_payload}\n\n"
