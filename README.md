@@ -6,6 +6,18 @@
 
 Review Indian and commercial agreements, detect statutory and financial risks, and anchor every finding to exact character offsets and PDF pages.
 
+<br />
+
+<p>
+  <a href="https://vakeel-contract.sujeetv559.workers.dev/#/">
+    <img src="https://img.shields.io/badge/🚀_Launch_Live_Demo-0D9488?style=for-the-badge" alt="Launch Live Demo" height="34" />
+  </a>
+  &nbsp;
+  <a href="https://vakeel-contract-api.onrender.com/docs">
+    <img src="https://img.shields.io/badge/Swagger_API_Docs-1E293B?style=for-the-badge&logo=swagger&logoColor=85EA2D" alt="Swagger API Docs" height="34" />
+  </a>
+</p>
+
 <p>
   <a href="https://github.com/sujeetv-125/vakeel-contract/actions/workflows/ci.yml">
     <img src="https://github.com/sujeetv-125/vakeel-contract/actions/workflows/ci.yml/badge.svg" alt="CI Status" />
@@ -19,20 +31,35 @@ Review Indian and commercial agreements, detect statutory and financial risks, a
 </p>
 
 <p>
-  <a href="https://vakeel-contract.pages.dev"><strong>🚀 Live Demo</strong></a> ·
-  <a href="https://vakeel-contract-api.onrender.com/docs"><strong>Swagger API Docs</strong></a> ·
+  <a href="#-live-demo--try-it-in-30-seconds">Live Demo Guide</a> ·
   <a href="#architecture">Architecture</a> ·
   <a href="#benchmarks--verification">Benchmarks</a> ·
-  <a href="./SECURITY.md">Security</a>
+  <a href="./SECURITY.md">Security</a> ·
+  <a href="#quick-start">Quick Start</a>
 </p>
 
 <br />
 
-<img src="./docs/assets/workspace.png" alt="Vakeel Contract Split-Screen Review Workspace" width="100%" />
+<a href="https://vakeel-contract.sujeetv559.workers.dev/#/">
+  <img src="./docs/assets/workspace.png" alt="Vakeel Contract Split-Screen Review Workspace — Click to open Live Demo" width="100%" />
+</a>
 
-<sub><i>Split-screen review workstation: deterministic Indian statutory risk detection (Section 74 penalty) anchored directly to highlighted verbatim source text with a clause jump rail.</i></sub>
+<sub><i>Click the preview above to open the live workstation — deterministic Indian statutory risk detection (Section 74 penalty) anchored directly to highlighted verbatim source text with a clause jump rail.</i></sub>
 
 </div>
+
+---
+
+## 🚀 Live Demo — Try It in 30 Seconds
+
+> [!IMPORTANT]
+> **Live Application:** [**vakeel-contract.sujeetv559.workers.dev**](https://vakeel-contract.sujeetv559.workers.dev/#/) · **Zero sign-up and zero API keys required.**
+>
+> 1. **Open the live app** and click **Inspect Sample Indian MSA** (or upload any PDF/DOCX/TXT contract).
+> 2. **Run in `Rules (Offline)` mode** for instant deterministic screening—click any risk card (such as a Section 27 non-compete or Section 74 penalty) to jump straight to the highlighted verbatim clause in the source panel.
+> 3. **Optional — Test Hybrid AI:** Attach a Bring-Your-Own-Key (BYOK) from Gemini, Groq, OpenAI, OpenRouter, Mistral, or DeepSeek (held strictly in browser memory) and compare **Rules vs. Hybrid** or **Client vs. Vendor** runs side by side.
+>
+> <sub>*Note: The FastAPI backend runs on Render's free tier; the very first request after an idle period may take ~40–60 seconds to cold-start before responding normally.*</sub>
 
 ---
 
@@ -41,11 +68,6 @@ Review Indian and commercial agreements, detect statutory and financial risks, a
 | **0.99 Macro F1** | **100% Grounded** | **2.3 ms Latency** | **331 Tests (88% Cov)** | **Zero-Key Offline Mode** |
 | :---: | :---: | :---: | :---: | :---: |
 | Offline rules benchmark (`1.00` precision, `12/12` adversarial traps passed) | `80/80` extracted quotes verified to exact `char_start`/`char_end` spans | Mean deterministic scan time (`3.4 ms` p95, `0` LLM tokens) | `323` unit/API + `8` live MongoDB 8.0 integration tests, clean `ruff` & `mypy` | Runs offline with YAML rules or hybrid across `10` BYOK LLM providers |
-
-> [!TIP]
-> **Try it in 30 seconds (no API key needed):** Open the [Live Application](https://vakeel-contract.pages.dev), click **Inspect Sample Indian MSA**, and run **Rules (Offline)** mode to see instant clause grounding and statutory redlines.
->
-> *Note: The backend runs on Render's free tier, so the first request after inactivity takes ~40–60s to cold-start.*
 
 ---
 
@@ -59,7 +81,9 @@ Most LLM contract tools hallucinate quotes, break when an API rate-limits, and d
 * **Production-Grade Async Jobs:** Long-running reviews dispatch via `202 Accepted`, stream live progress over **Server-Sent Events (SSE)**, persist immutable run history in `analysis_runs` for diffing/comparison (e.g., *Client vs. Vendor* or *Rules vs. Hybrid*), and coordinate concurrency using **MongoDB `$$NOW` fenced leases** to prevent duplicate runs and deletion races.
 
 <div align="center">
-  <img src="./docs/assets/landing.png" alt="Vakeel Contract Landing Page and Live Evidence Preview" width="92%" />
+  <a href="https://vakeel-contract.sujeetv559.workers.dev/#/">
+    <img src="./docs/assets/landing.png" alt="Vakeel Contract Landing Page and Live Evidence Preview" width="92%" />
+  </a>
 </div>
 
 ---
@@ -81,7 +105,7 @@ flowchart LR
     J --> K[SSE Live Updates & Split-Screen UI]
 ```
 
-**Stack:** `Python 3.11–3.14` · `FastAPI` · `Pydantic v2` · `MongoDB 8.0 (Async PyMongo)` · `React 19` · `TypeScript 5` · `Tailwind CSS v4` · `Vite 6` · `Docker` · `Cloudflare Pages` · `Render` · `GitHub Actions`
+**Stack:** `Python 3.11–3.14` · `FastAPI` · `Pydantic v2` · `MongoDB 8.0 (Async PyMongo)` · `React 19` · `TypeScript 5` · `Tailwind CSS v4` · `Vite 6` · `Docker` · `Cloudflare Workers` · `Render` · `GitHub Actions`
 
 See [ARCHITECTURE.md](./ARCHITECTURE.md) for detailed layer boundaries and design decisions.
 
