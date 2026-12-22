@@ -7,7 +7,7 @@ pydantic-settings==2.16.4
 pymongo==4.20.3
 google-genai==3.9.0
 httpx==0.29.0
-pypdf==7.3.1
+pypdf==7.4.1
 python-multipart==0.0.34
 charset-normalizer==3.5.3
 PyYAML==6.0.5
