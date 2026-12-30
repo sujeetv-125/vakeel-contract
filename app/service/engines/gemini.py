@@ -193,16 +193,8 @@ def _retry_delay(exc: BaseException, attempt: int, settings: Settings) -> float:
     if isinstance(exc, errors.APIError) and exc.code == 429:
         _, hinted = _quota_info(exc)
         delay = min(120.0, hinted + 1.0) if hinted else min(65.0, 20.0 * (attempt + 1))
-        return delay + random.uniform(0, base)  # noqa: S311 - retry jitter, not security
-
-    if isinstance(exc, errors.APIError) and exc.code in _OVERLOAD_HTTP_CODES:
-        # Overload / 503-504 spikes need wider backoff than 1-2s; scales down to 0 in fast tests.
-        overload_base = base * 4.0
-        delay = min(60.0, overload_base * 2**attempt)
-        jitter = random.uniform(0, overload_base * 0.5)  # noqa: S311 - retry jitter, not security
-        return delay + jitter
-
-    delay = min(30.0, base * 2**attempt)
+    else:
+        delay = min(30.0, base * 2**attempt)
     return delay + random.uniform(0, base)  # noqa: S311 - retry jitter, not security
 
 
@@ -388,16 +380,20 @@ class GeminiEngine:
                     models.append(fallback)
         return models
 
-    def _extend_cooldown(self, model: str, delay: float) -> None:
-        if delay <= 0:
-            return
-        until = time.monotonic() + delay
-        if until > self._model_cooldowns.get(model, 0.0):
-            self._model_cooldowns[model] = until
+    def _extend_cooldown(self, model: str, delay: float) -> float:
+        """Hold other requests off ``model`` for ``delay`` seconds and return that deadline."""
 
-    async def _wait_for_cooldown(self, model: str) -> None:
-        remaining = self._model_cooldowns.get(model, 0.0) - time.monotonic()
-        if remaining > 0:
+        until = time.monotonic() + delay
+        if delay > 0 and until > self._model_cooldowns.get(model, 0.0):
+            self._model_cooldowns[model] = until
+        return until
+
+    async def _wait_for_cooldown(self, model: str, already_waited: float = 0.0) -> None:
+        """Sleep out a cooldown, skipping one this request has already slept through."""
+
+        until = self._model_cooldowns.get(model, 0.0)
+        remaining = until - time.monotonic()
+        if until > already_waited and remaining > 0:
             await asyncio.sleep(remaining)
 
     def _get_client(self) -> Any:
@@ -443,8 +439,10 @@ class GeminiEngine:
         last_exc: BaseException | None = None
         for model_index, model in enumerate(models):
             config = _build_config(model, llm_schema, settings)
+            has_fallback = model_index + 1 < len(models)
+            waited_until = 0.0
             for attempt in range(settings.gemini_max_retries + 1):
-                await self._wait_for_cooldown(model)
+                await self._wait_for_cooldown(model, waited_until)
                 started = time.monotonic()
                 try:
                     async with self._semaphore:
@@ -479,9 +477,14 @@ class GeminiEngine:
                     last_exc = exc
                     if not _is_retryable(exc) or attempt >= settings.gemini_max_retries:
                         break
+                    overloaded = (
+                        isinstance(exc, errors.APIError) and exc.code in _OVERLOAD_HTTP_CODES
+                    )
+                    if overloaded and has_fallback and attempt >= 1:
+                        break  # another model is a better bet than a longer wait on a busy one
                     delay = _retry_delay(exc, attempt, settings)
                     if isinstance(exc, errors.APIError) and exc.code in {429, *_OVERLOAD_HTTP_CODES}:
-                        self._extend_cooldown(model, delay)
+                        waited_until = self._extend_cooldown(model, delay)
                     logger.warning(
                         "engine=gemini analysis=%s model=%s attempt=%d failed (%s); retrying in %.1fs",
                         kind.value,
@@ -492,7 +495,7 @@ class GeminiEngine:
                     )
                     await asyncio.sleep(delay)
 
-            if model_index + 1 < len(models) and last_exc is not None and _should_fall_back(last_exc):
+            if has_fallback and last_exc is not None and _should_fall_back(last_exc):
                 logger.warning(
                     "engine=gemini analysis=%s model=%s unavailable (%s); falling back to %s",
                     kind.value,
